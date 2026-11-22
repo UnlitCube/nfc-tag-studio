@@ -26,6 +26,29 @@ export interface NfcServiceDeps {
   log(line: string): void;
   /** Whether advanced mode is on (transmitApdu is refused otherwise). */
   isAdvancedMode(): boolean;
+  /**
+   * The NTAG passwords tags refused, kept across processes (userData/refused-passwords.json,
+   * src/main/services/refused-passwords.ts; 2026-11-22 CLI review). Optional: absent =
+   * the service's in-memory record only (as before). When present the service looks at
+   * it IN ADDITION to the memory before each PWD_AUTH (a password this tag refused is not
+   * sent - AUTHLIM), records a refusal (add), forgets the tag after a password it took
+   * (forget), and after a write that changed the PWD page forgets the tag and records the
+   * password the write authenticated with when it differs from the new one. Written in
+   * call order and awaited before the read / write resolves; a failure to write it is
+   * logged (no password, no UID) and does not fail the operation. The window (app.ts)
+   * and the command (cli/context.ts) pass the same store, so they share the record.
+   */
+  refusedPasswords?: RefusedPasswordRecord;
+}
+
+/** The part of the refused-password store (RefusedPasswordStore) the service uses. */
+export interface RefusedPasswordRecord {
+  /** This tag (UID hex) refused this password (8 hex digits) before. */
+  has(uid: string, pw: string): boolean;
+  /** Record a refusal (persisted before resolving). */
+  add(uid: string, pw: string): Promise<void>;
+  /** Forget every refusal of this tag. */
+  forget(uid: string): Promise<void>;
 }
 
 /**
@@ -40,6 +63,19 @@ export interface NfcServiceInit {
    * reader exists, so tests can never touch a real tag). Default true.
    */
   pcsc?: boolean;
+  /**
+   * Tests only: the virtual reader to use instead of a fresh one, so a test can
+   * drive it (e.g. SimulatorBackend.setRawSession(true) to pose as a Sony PaSoRi
+   * 4.0, D16). The app never passes it.
+   */
+  simulator?: import('./simulator').SimulatorBackend;
+  /**
+   * Tests only: the wait before the new connection that checks a Sony PaSoRi 4.0 tag
+   * after a refused page (default 150 ms, measured on the real reader; 0 = none). Also
+   * how long an identification whose NTAG203 probe was refused (a read-protected NTAG213
+   * on a 4.0) holds the reader after closing its connection (2026-11-22).
+   */
+  reopenAfterRefusalMs?: number;
 }
 
 export interface NfcService {
@@ -50,6 +86,13 @@ export interface NfcService {
   refreshReaders(): Promise<void>;
   /** Identify the tag on the active reader again (retry after cardState 'error' / 'unsupported'). */
   reidentify(): Promise<void>;
+  /**
+   * Forget every password the tag `uid` refused: this process's memory (all readers) and
+   * the record shared with the commands (deps.refusedPasswords). The operator asks for it
+   * (the binary editor's 記録を消す) when a password was refused by mistake - e.g. a
+   * response lost to a bad placement. The next read / write sends the password again.
+   */
+  forgetRefusedPasswords(uid: string): Promise<void>;
   selectReader(name: string | null): Promise<void>;
   setDriverMode(mode: ReaderDriverMode): Promise<void>;
   /** Applies to the tag on the reader now (or the next one placed); cleared when that tag leaves. */

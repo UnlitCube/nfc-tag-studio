@@ -72,7 +72,7 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
   start: [
     {
       body: [
-        'NFC Tag Studio は、自組織で管理する NFC タグ（NTAG213/215/216・MIFARE Classic 1K/4K・FeliCa Lite-S）を、読み取り・編集・書き込み・バックアップ・一括発行するためのデスクトップアプリです。',
+        'NFC Tag Studio は、自組織で管理する NFC タグ（NTAG213/215/216・NTAG203・MIFARE Classic 1K/4K・FeliCa Lite-S）を、読み取り・編集・書き込み・バックアップ・一括発行するためのデスクトップアプリです。',
       ],
     },
     {
@@ -137,8 +137,9 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
         '下の帯の［タグに書き込む］で、リーダーの上のタグに書き込みます。そのすぐ左の［キャンセル］（未書き込みの変更があるとき）／［閉じる］で、読み取る前の画面に戻ります。',
         '［タグに書き込む］は、変更したページ・ブロックだけを書き込みます。書き込む前に、書き込み先のタグ（種類と UID）を確認に出します。',
         '読み取ったタグと別のタグ、ファイル、新規の文書から書き込むと「複製」になります。そのときは書き込み先のタグを先に読み取り、その中身との違いだけを書き込みます。',
-        'パスワードで保護した NTAG は、［パスワードを入力］でパスワードを入れてから、読み取り・書き込みをします。パスワードはアプリに保存しません。パスワード認証は ACR122U などのリーダーでだけ使えます（Sony PaSoRi などのストレージ方式のリーダーでは、パスワード欄は使えません）。',
+        'パスワードで保護した NTAG は、［パスワードを入力］でパスワードを入れてから、読み取り・書き込みをします。パスワードはアプリに保存しません。パスワード認証は、Sony PaSoRi 4.0 や ACR122U などのリーダーで使えます（Sony PaSoRi 3.0 などのストレージ方式だけのリーダーでは、パスワード欄は使えません）。タグが一度受け付けなかったパスワードは、試行の上限を使い切らないよう、そのタグを置き直すまで送りません。',
         'ロック済みのページは編集できません。CC・ロック・設定・パスワード・トレーラなどの保護領域は、上級者モードで「保護領域も編集して書き込む」をオンにしたときだけ編集できます。',
+        'NTAG203 は 42 ページです。ユーザー領域はページ 4〜39（144 バイト）で、パスワードや設定のページはありません。ページ 40 は動的ロック、ページ 41 は片方向のカウンタで、どちらも保護領域です（書き換えると戻せません）。パラメータ（フラグ）編集では、ロックとカウンタの状態を表示するだけです。',
         '画面を移っても、未書き込みの変更は残ります。左のメニューの「バイナリ編集」に印が付き、画面の下の状態表示に変更の数が出ます。',
         'ほかの画面で読み取ったタグは、この画面には入りません。「読み取り」画面で読んだタグを編集するときは、［バイナリ編集で開く］を押します。',
       ],
@@ -182,7 +183,8 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
         '初期化するタグをリーダーの上に置いて、［タグを読み取る］を押します（この画面では、置いただけでは読み取りません）。',
         '「工場出荷時に戻すもの」と「戻せないもの」を確かめます。ロックビット・恒久ロック（CFGLCK）・FeliCa の書込保護など、物理的に戻せないものは書き換えず、理由を出します。',
         '［初期化する］を押すと、確認に初期化するタグ（種類と UID）が出ます。「初期化」と入力してから実行します。直前にタグを読み取り直し、別のタグや中身が変わったタグには書き込みません。',
-        'パスワードで保護されたタグは、保護を外してからでないと初期化できません（Sony PaSoRi などのストレージ方式のリーダーでは、パスワード認証ができません）。',
+        'パスワードで保護されたタグは、保護を外してからでないと初期化できません（Sony PaSoRi 3.0 などのストレージ方式だけのリーダーでは、パスワード認証ができません）。',
+        'NTAG203 は、ユーザー領域（ページ 4〜39）だけを工場出荷時の内容に戻します。CC（一度だけ書ける）・ロックビット・カウンタ（片方向）は書き換えず、工場出荷時の値と違うときは「戻せないもの」に出します。',
       ],
     },
     { note: { tone: 'danger', text: '運用していたパスワードや鍵では管理できなくなり、元に戻せません。大切なタグは、先に「バックアップ・複製」で保存してください。' } },
@@ -198,7 +200,7 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
         '「発行台帳に記録のある UID のタグはスキップする」をオンにすると、発行済みのタグへの二重の発行を防げます。',
         '「空のタグにだけ書き込む」を選ぶと、すでにデータがあるタグには書きません。',
         '止めた後は、［続きから再開］で前回の続きの番号・行から、［最初からやり直す…］で最初の番号から発行します。',
-        '発行後にパスワードで保護する設定（上級者モード）は、ACR122U などのリーダーで使います。Sony PaSoRi などのストレージ方式のリーダーで保護すると、そのタグは、パスワードが分かっていても、このリーダーでは後から読み書きできなくなります。',
+        '発行後にパスワードで保護する設定（上級者モード）は、Sony PaSoRi 4.0 や ACR122U などのリーダーで使います。Sony PaSoRi 3.0 などのストレージ方式だけのリーダーで保護すると、そのタグは、パスワードが分かっていても、このリーダーでは後から読み書きできなくなります。NTAG203 にはパスワードの機能がないので、この設定はありません。',
         '発行の記録は「発行台帳」に残ります（鍵やパスワードは記録しません）。',
       ],
     },
@@ -220,8 +222,10 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
     {
       heading: '対応リーダーとできること',
       list: [
-        'Sony PaSoRi（RC-S380 など）: NTAG213/215/216 と FeliCa Lite-S の読み書きができます（ストレージ方式）。パスワード認証・NFC カウンタ・署名の読み取りは使えません（パスワードで保護したページは、パスワードが分かっていても読み書きできません）。MIFARE Classic の読み書きは、まだ確かめていません。',
+        'Sony PaSoRi 3.0（RC-S380 など）: NTAG213/215/216 と FeliCa Lite-S の読み書きができます（ストレージ方式）。パスワード認証・NFC カウンタ・署名の読み取りは使えません（パスワードで保護したページは、パスワードが分かっていても読み書きできません）。MIFARE Classic の読み書きは、まだ確かめていません。',
+        'Sony PaSoRi 4.0（RC-S300）: 読み書きは 3.0 と同じストレージ方式です。パスワードを入れた読み書きと、「読み取り」画面の［詳しく調べる］（型番・NFC カウンタ・署名）のときだけ、生のコマンドを使います（Windows のみ）。種類を確かめるページ（ページ 3）まで読み取りを保護したタグは、4.0 でも読めないことがあります（ACR122U などで読み取ります）。',
         'ACR122U など（ACR122U 方式）: 読み書きに加えて、パスワード認証・カウンタ・署名も使えます。',
+        'NTAG203（NTAG21x の前の世代）: 読み書き・NDEF・消去・完全初期化・一括発行に使えます。パスワード保護・署名・NFC カウンタの機能はないので、どのリーダーでもパスワード欄と［詳しく調べる］は出ません。NTAG213 と同じ容量情報（CC）を返すため、アプリはページ 40 から先の読み取りなどへの答え方で見分けます。',
         'USB セキュリティトークン（YubiKey など）や接触型のスマートカードリーダーは、NFC リーダーと判定できないので、自動選択では使いません。NFC リーダーなのに判定されないときだけ、「設定」の「使用するリーダー」で選んでください（選ぶ前に確認が出ます。選ぶと、その機器にタグを確かめるコマンドを送ります）。',
       ],
     },
@@ -258,7 +262,7 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
     {
       note: {
         tone: 'warn',
-        text: '読み取り専用にする設定（書込保護）は、書き込んだ後にタグをリーダーから離して置き直すと有効になります。一度有効になった書込保護は、元に戻せません。',
+        text: '読み取り専用にする設定（書込保護）は、書き込んだ後にタグをリーダーから離して置き直すと有効になります（Sony PaSoRi 4.0 では、次にタグを読み書きしたときから有効になります）。一度有効になった書込保護は、元に戻せません。',
       },
     },
   ],
@@ -345,9 +349,9 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
       ],
     },
     {
-      heading: 'Sony PaSoRi でパスワード保護やカウンタが使えません',
+      heading: 'Sony PaSoRi 3.0 でパスワード保護やカウンタが使えません',
       body: [
-        'Sony PaSoRi はストレージ方式で動くため、パスワード認証・NFC カウンタ・署名の読み取りは使えません。パスワードで保護したタグは、パスワードが分かっていても PaSoRi では読み書きできません。これらを使うときは、ACR122U などのリーダーを使います。',
+        'Sony PaSoRi 3.0 はストレージ方式だけで動くため、パスワード認証・NFC カウンタ・署名の読み取りは使えません。パスワードで保護したタグは、パスワードが分かっていても 3.0 では読み書きできません。これらを使うときは、Sony PaSoRi 4.0 や ACR122U などのリーダーを使います。Sony PaSoRi 4.0 で使えないときは、「設定」の「通信方式」を「自動」に戻してください。',
       ],
     },
     {
@@ -358,11 +362,20 @@ const JA: Record<HelpTopicId, HelpBlock[]> = {
     },
     {
       heading: '保護（読み取り専用・パスワード）を設定したのに効きません',
-      body: ['保護の設定は、タグをリーダーから離して置き直すと有効になります。'],
+      body: ['保護の設定は、タグをリーダーから離して置き直すと有効になります。FeliCa Lite-S の書込保護は、Sony PaSoRi 4.0 では置き直さなくても、次にタグを読み書きしたときから有効になります。'],
     },
     {
       heading: '他人の交通系 IC や社員証を複製できますか',
       body: ['できません。それらは鍵で保護されており、UID も固定です。このアプリは、鍵を管理している自組織のタグを発行・編集するためのものです。'],
+    },
+    {
+      // design-cli §8 (2026-11-22): the command for other applications (`nfcts`).
+      heading: '他のアプリから読み書きできますか（コマンド）',
+      body: [
+        'できます。zip 版を展開したフォルダーにある nfcts.cmd（または「NFC Tag Studio.exe --cli --」）で、タグの読み取り（結果は JSON）・URL やテキストの書き込み・ページやブロックの書き込み・一括発行のテンプレートでの 1 枚ずつの発行ができます。ポータブル版からは使えません。',
+        'このアプリを開いている間は、他のアプリからの要求をこのアプリが代わりに実行し、書き込んだときは画面の右下に知らせます。開いていないときは、コマンドがリーダーを使います。同時に 2 つが同じリーダーを使うことはありません。',
+        '使い方・終了コード・呼び出しの例は、Wiki の「コマンドで使う」のページにあります。',
+      ],
     },
   ],
 };
@@ -371,7 +384,7 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
   start: [
     {
       body: [
-        'NFC Tag Studio is a desktop app for reading, editing, writing, backing up and batch-issuing the NFC tags your organisation manages (NTAG213/215/216, MIFARE Classic 1K/4K, FeliCa Lite-S).',
+        'NFC Tag Studio is a desktop app for reading, editing, writing, backing up and batch-issuing the NFC tags your organisation manages (NTAG213/215/216, NTAG203, MIFARE Classic 1K/4K, FeliCa Lite-S).',
       ],
     },
     {
@@ -432,8 +445,9 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
         '"Write to tag" in the bar at the bottom writes to the tag on the reader. Right next to it, "Cancel" (with unsaved changes) or "Close" takes you back to the start of the screen.',
         '"Write to tag" writes only the changed pages / blocks. Before writing, the confirmation shows the target tag (type and UID).',
         'Writing a document of another tag, a file or a new document is a "copy": the target tag is read first and only what differs from it is written.',
-        'For a password-protected NTAG, enter it with "Enter password" before reading or writing. The password is never stored by the app. Password auth works only with readers such as the ACR122U (a storage-only reader such as a Sony PaSoRi cannot use the password field).',
+        'For a password-protected NTAG, enter it with "Enter password" before reading or writing. The password is never stored by the app. Password auth works with readers such as a Sony PaSoRi 4.0 or an ACR122U (a storage-only reader such as a Sony PaSoRi 3.0 cannot use the password field). A password the tag refused is not sent to it again until the tag is placed again, so it uses up no more tries on the tag.',
         'Locked pages cannot be edited. Protected areas (CC, locks, configuration, password, trailers) can be edited only with "Edit and write protected areas too" in advanced mode.',
+        'An NTAG203 has 42 pages: user memory is pages 4-39 (144 bytes), and there are no password or configuration pages. Page 40 is the dynamic lock and page 41 a one-way counter; both are protected areas (a change cannot be undone). "Parameters / flags" only shows the state of its locks and counter.',
         'Unsaved changes stay when you switch screens. The "Binary editor" item in the left menu gets a mark and the status bar at the bottom shows how many changes there are.',
         'A tag read on another screen does not come into this screen. To edit a tag read on the Read screen, press "Open in binary editor".',
       ],
@@ -474,7 +488,8 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
         'Place the tag on the reader and press "Read tag" (placing a tag alone does not read it on this screen).',
         'Check "Goes back to the factory state" and "Cannot go back". What physically cannot go back - lock bits, CFGLCK, FeliCa write protection - is not written, and the reason is shown.',
         'Press "Reset": the confirmation names the tag (type and UID) and asks you to type "reset". The tag is read again right before; another tag, or a tag whose content changed, is not written.',
-        'A password-protected tag must have its protection removed first (storage-type readers such as the Sony PaSoRi cannot authenticate).',
+        'A password-protected tag must have its protection removed first (storage-only readers such as the Sony PaSoRi 3.0 cannot authenticate).',
+        'On an NTAG203 only the user memory (pages 4-39) goes back to the factory content. The CC (one-time), the lock bits and the counter (one-way) are never written; when they differ from the factory values they are listed under "Cannot go back".',
       ],
     },
     { note: { tone: 'danger', text: 'The password and keys you used no longer manage the tag, and this cannot be undone. Save important tags first under "Backup & duplicate".' } },
@@ -490,7 +505,7 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
         'With "Skip tags whose UID is in the issue log", tags that were already issued are not issued twice.',
         '"Only write blank tags" skips tags that already hold data.',
         'After stopping, "Resume" continues with the next number / row, and "Start over…" issues from the first number again.',
-        'Password protection after issuing (advanced mode) is meant for readers such as the ACR122U. A tag protected with a storage-only reader such as a Sony PaSoRi can no longer be read or written with that reader, even with the password.',
+        'Password protection after issuing (advanced mode) is meant for readers such as a Sony PaSoRi 4.0 or an ACR122U. A tag protected with a storage-only reader such as a Sony PaSoRi 3.0 can no longer be read or written with that reader, even with the password. The NTAG203 has no password feature, so this option is not offered for it.',
         'Records are kept in the issue log (keys and passwords are never recorded).',
       ],
     },
@@ -509,8 +524,10 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
     {
       heading: 'Supported readers and what they can do',
       list: [
-        'Sony PaSoRi (RC-S380 etc.): reads and writes NTAG213/215/216 and FeliCa Lite-S (storage transport). Password auth, the NFC counter and the signature are not available (password-protected pages cannot be read or written, even with the password). MIFARE Classic has not been verified yet.',
+        'Sony PaSoRi 3.0 (RC-S380 etc.): reads and writes NTAG213/215/216 and FeliCa Lite-S (storage transport). Password auth, the NFC counter and the signature are not available (password-protected pages cannot be read or written, even with the password). MIFARE Classic has not been verified yet.',
+        'Sony PaSoRi 4.0 (RC-S300): reads and writes with the storage transport, like the 3.0. It uses raw commands only for reads and writes with a password and for "Look closer" on the Read screen (model, NFC counter, signature), on Windows only. A tag whose read protection reaches the page that tells its type (page 3) may not be readable with a 4.0 either (read it with a reader such as an ACR122U).',
         'ACR122U and similar (ACR122U transport): password auth, counter and signature as well as read/write.',
+        'NTAG203 (the generation before NTAG21x): read and write, NDEF, erase, factory reset and batch issue. It has no password protection, signature or NFC counter, so the password field and "Look closer" are not shown for it on any reader. It returns the same capability container (CC) as an NTAG213, so the app tells them apart by how the tag answers, for example, a read from page 40 on.',
         'USB security tokens (YubiKey etc.) and contact smart card readers are not detected as NFC readers, so automatic selection never uses them. Only if an NFC reader is not detected, choose it under "Reader to use" in Settings (you are asked first; the app then sends that device commands to check for a tag).',
       ],
     },
@@ -544,7 +561,7 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
     {
       note: {
         tone: 'warn',
-        text: 'Write protection (read-only) takes effect after the tag is taken off the reader and placed again. Once in effect, it cannot be undone.',
+        text: 'Write protection (read-only) takes effect after the tag is taken off the reader and placed again (with a Sony PaSoRi 4.0, from the next read or write). Once in effect, it cannot be undone.',
       },
     },
   ],
@@ -631,9 +648,9 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
       ],
     },
     {
-      heading: 'Password protection or the counter does not work with a Sony PaSoRi',
+      heading: 'Password protection or the counter does not work with a Sony PaSoRi 3.0',
       body: [
-        'A Sony PaSoRi runs the storage transport, so password auth, the NFC counter and the signature are not available. A password-protected tag cannot be read or written with a PaSoRi, even with the password. Use a reader such as an ACR122U for those.',
+        'A Sony PaSoRi 3.0 runs the storage transport only, so password auth, the NFC counter and the signature are not available. A password-protected tag cannot be read or written with a 3.0, even with the password. Use a reader such as a Sony PaSoRi 4.0 or an ACR122U for those. If they do not work with a Sony PaSoRi 4.0, set "Transport" in Settings back to Automatic.',
       ],
     },
     {
@@ -644,11 +661,19 @@ const EN: Record<HelpTopicId, HelpBlock[]> = {
     },
     {
       heading: 'I set protection (read-only, password) but it has no effect',
-      body: ['Protection takes effect after the tag is taken off the reader and placed again.'],
+      body: ['Protection takes effect after the tag is taken off the reader and placed again. FeliCa Lite-S write protection takes effect from the next read or write with a Sony PaSoRi 4.0, without placing the tag again.'],
     },
     {
       heading: "Can I clone someone's transit card or ID?",
       body: ["No. Those are key-protected with a fixed UID. This app is for issuing and editing your own organisation's tags, for which you hold the keys."],
+    },
+    {
+      heading: 'Can other applications read and write tags (command)?',
+      body: [
+        'Yes. With nfcts.cmd in the folder of the zip version (or "NFC Tag Studio.exe --cli --"), another application can read a tag (the result is JSON), write a URL or text, write pages or blocks, and issue one tag at a time from a batch-issue template. The portable version cannot run it.',
+        'While this app is open, it runs the requests of other applications itself and tells you at the bottom right when one wrote to a tag. When it is not open, the command uses the reader. Two of them never use the same reader at the same time.',
+        'Usage, exit codes and examples are on the "Using the command" page of the wiki.',
+      ],
     },
   ],
 };

@@ -224,6 +224,15 @@ describe('createPcscBackend (fake Winscard loop)', () => {
     expect(Array.from(inserted[0].atr)).toEqual(Array.from(atr));
   });
 
+  it('2026-11-22: the first reader list comes BEFORE "service ok" (no "ok with no readers" moment)', async () => {
+    fake.readerNames = [READER];
+    await begin();
+    const firstReaders = captured.findIndex((e) => e.type === 'readers' && e.readers.length > 0);
+    const firstOk = captured.findIndex((e) => e.type === 'service' && e.state === 'ok');
+    expect(firstReaders).toBeGreaterThanOrEqual(0);
+    expect(firstOk).toBeGreaterThan(firstReaders);
+  });
+
   it('diffs a card insertion then removal into card-inserted / card-removed', async () => {
     fake.readerNames = [READER];
     fake.setCard(READER, null); // reader present, no card

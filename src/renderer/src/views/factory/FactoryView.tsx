@@ -55,6 +55,10 @@ function issueText(t: TFunc, img: TagImage, lang: LanguageSetting, i: FactoryIss
       return t('factory.issue.cfgLock');
     case 'cc-otp':
       return t('factory.issue.ccOtp');
+    case 'cc-kept':
+      return t('factory.issue.ccKept');
+    case 'counter-oneway':
+      return t('factory.issue.counterOneway');
     case 'counter':
       return t('factory.issue.counter');
     case 'unread':
@@ -72,6 +76,14 @@ function sameContent(a: TagImage, b: TagImage): boolean {
   if (a.uid.toUpperCase() !== b.uid.toUpperCase() || a.kind !== b.kind || a.data.length !== b.data.length) return false;
   for (let i = 0; i < a.data.length; i++) if (a.data[i] !== b.data[i]) return false;
   return true;
+}
+
+/**
+ * "Already factory": with PWD / PACK or MIFARE keys (unknowable - written every time)
+ * it says those are written again; an NTAG203 has none, so nothing is written at all.
+ */
+function alreadyKey(plan: FactoryPlan): 'factory.already' | 'factory.alreadyNothing' {
+  return plan.unknowable.length > 0 ? 'factory.already' : 'factory.alreadyNothing';
 }
 
 export function FactoryView() {
@@ -110,7 +122,7 @@ export function FactoryView() {
             : !advanced
               ? t('factory.why.advanced')
               : plan.writes.length === 0
-                ? t('factory.already')
+                ? t(alreadyKey(plan))
                 : null;
 
   /** Clear this screen's own write result only (D15: another screen's stays there). */
@@ -269,7 +281,7 @@ export function FactoryView() {
               <>
                 <Card title={t('factory.restore.title')} icon={RotateCcw}>
                   <div className="stack" data-testid="factory-restore">
-                    {plan.alreadyFactory ? <Callout tone="ok">{t('factory.already')}</Callout> : null}
+                    {plan.alreadyFactory ? <Callout tone="ok">{t(alreadyKey(plan))}</Callout> : null}
                     <ul className="erase-list">
                       {plan.areas.map((a) => (
                         <li key={a.area} data-area={a.area}>

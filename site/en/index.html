@@ -33,7 +33,7 @@
         <div>
           <span class="eyebrow">Free &amp; open source (MIT)</span>
           <h1><span class="nb">Issue and edit</span> <span class="nb">your organization's NFC tags.</span></h1>
-          <p class="lead">A Windows desktop app to read, edit, write, back up and batch-issue NTAG213/215/216, MIFARE Classic and FeliCa Lite-S tags &mdash; for numbering employee and member cards, or writing URLs and Wi-Fi settings.</p>
+          <p class="lead">A Windows desktop app to read, edit, write, back up and batch-issue NTAG213/215/216, NTAG203, MIFARE Classic and FeliCa Lite-S tags &mdash; for numbering employee and member cards, or writing URLs and Wi-Fi settings.</p>
           <div class="actions">
             <a class="btn btn-primary" href="https://github.com/UnlitCube/nfc-tag-studio/releases">Download</a>
             <a class="btn" href="https://github.com/UnlitCube/nfc-tag-studio/blob/master/README.en.md">Read the README</a>
@@ -134,6 +134,7 @@
           <li>Storage-type readers such as the Sony PaSoRi cannot do NTAG password authentication, NFC counters or signature reads.</li>
           <li>ACR122U-type readers and MIFARE Classic have been checked with the virtual reader only.</li>
           <li>FeliCa support is limited to FeliCa Lite-S (no transit cards).</li>
+          <li>The NTAG203 (the generation before NTAG21x) works like the NTAG213/215/216 but has no password protection, signature or NFC counter; writing its page 40 (dynamic lock) or 41 (one-way counter) cannot be undone.</li>
         </ul>
         <p class="meta">See the <a href="https://github.com/UnlitCube/nfc-tag-studio/blob/master/CHANGELOG.md">CHANGELOG</a> (Japanese) for changes.</p>
       </div>

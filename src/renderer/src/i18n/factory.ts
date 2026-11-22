@@ -29,6 +29,7 @@ export default defineMessages({
     'factory.area.mc': 'FeliCa の MC（ブロック 0x88）: 工場出荷時の値に（保護の設定はそのまま）',
     'factory.area.reg': 'FeliCa の REG',
     'factory.already': 'データと設定は、すでに工場出荷時の状態です（読み出せないパスワード・鍵だけを書き直します）',
+    'factory.alreadyNothing': 'データは、すでに工場出荷時の状態です。書き換えるものはありません',
     'factory.writes.pages': '書き換えるページ: {n}',
     'factory.writes.blocks': '書き換えるブロック: {n}',
 
@@ -39,13 +40,15 @@ export default defineMessages({
     'factory.issue.cfgLock': '設定は恒久ロック（CFGLCK）されています。設定のページは戻せません',
     'factory.issue.ccOtp': '容量情報（CC）は一度だけ書ける領域で、工場出荷時の値に戻せない形に変わっています',
     'factory.issue.counter': 'NFC カウンタは止めますが、数えた値は戻せません',
+    'factory.issue.ccKept': '容量情報（CC、ページ 3）が工場出荷時の値と違います。一度だけ書ける領域なので、NTAG203 では書き換えません',
+    'factory.issue.counterOneway': 'カウンタ（ページ 41）は片方向で、増やすことしかできません。0 には戻せないので、そのままにします',
     'factory.issue.unread': '鍵かパスワードが必要で読めなかった所（{count}）は、そのままにします。MIFARE Classic は「MIFARE 鍵」で鍵を登録してから読み取り直してください',
     'factory.issue.felicaWp': 'FeliCa の書込保護（ブロック {list}）は、一度有効になると戻せません',
     'factory.issue.felicaRp': 'FeliCa の読取保護は、このアプリでは外せません（そのままにします）',
     'factory.issue.felicaSys': 'FeliCa のシステムブロックが読み取り専用です。MC は戻せません',
 
     'factory.block.password':
-      'パスワードで保護されています。保護を外さないと初期化できません。ACR122U などのリーダーで、バイナリ編集からパスワードを入力して保護を外してください（Sony PaSoRi などのストレージ方式のリーダーでは、パスワード認証ができません）。',
+      'パスワードで保護されています。保護を外さないと初期化できません。Sony PaSoRi 4.0 や ACR122U などのリーダーで、バイナリ編集からパスワードを入力して保護を外してください（Sony PaSoRi 3.0 などのストレージ方式だけのリーダーでは、パスワード認証ができません）。',
     'factory.block.interrupted': '読み取りが途中で途切れたページ・ブロックがあります。タグを置き直して、読み取り直してください。',
     'factory.otherTag': 'リーダーの上のタグ（{now}）は、読み取ったタグ（{read}）と違います。このタグを初期化するときは、読み取り直してください。',
 
@@ -88,6 +91,7 @@ export default defineMessages({
     'factory.area.mc': 'FeliCa MC (block 0x88): the factory value (protection settings kept)',
     'factory.area.reg': 'FeliCa REG',
     'factory.already': 'The data and settings are already in the factory state (only the password / keys, which cannot be read back, are written again)',
+    'factory.alreadyNothing': 'The data is already in the factory state. There is nothing to write',
     'factory.writes.pages': 'Pages to write: {n}',
     'factory.writes.blocks': 'Blocks to write: {n}',
 
@@ -98,13 +102,15 @@ export default defineMessages({
     'factory.issue.cfgLock': 'The configuration is locked for good (CFGLCK). The settings pages cannot go back',
     'factory.issue.ccOtp': 'The capability container (CC) is one-time programmable and was changed in a way that cannot go back',
     'factory.issue.counter': 'The NFC counter is switched off, but its value cannot be reset',
+    'factory.issue.ccKept': 'The capability container (CC, page 3) differs from the factory value. It is one-time programmable, so it is not written on an NTAG203',
+    'factory.issue.counterOneway': 'The counter (page 41) is one-way: it can only be increased and never goes back to 0, so it is left as it is',
     'factory.issue.unread': 'Areas not read (key or password needed, {count}) are left as they are. For MIFARE Classic, register the key under "MIFARE keys" and read again',
     'factory.issue.felicaWp': 'FeliCa write protection (block(s) {list}) cannot be undone once active',
     'factory.issue.felicaRp': 'FeliCa read protection cannot be removed by this app (it is left as it is)',
     'factory.issue.felicaSys': 'The FeliCa system blocks are read-only. MC cannot go back',
 
     'factory.block.password':
-      'The tag is password-protected. Remove the protection before resetting: on an ACR122U-type reader, enter the password in the binary editor and turn the protection off (storage-type readers such as the Sony PaSoRi cannot authenticate).',
+      'The tag is password-protected. Remove the protection before resetting: on a reader such as a Sony PaSoRi 4.0 or an ACR122U, enter the password in the binary editor and turn the protection off (storage-only readers such as the Sony PaSoRi 3.0 cannot authenticate).',
     'factory.block.interrupted': 'Some pages or blocks were cut off while reading. Place the tag again and read it again.',
     'factory.otherTag': 'The tag on the reader ({now}) is not the tag you read ({read}). To reset this tag, read it first.',
 

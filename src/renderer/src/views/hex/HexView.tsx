@@ -65,6 +65,7 @@ import {
   isForbiddenUnit,
   isMifare,
   isNtag,
+  isNtag203,
   isProtectedUnit,
   specFor,
 } from '@shared/tags';
@@ -97,7 +98,7 @@ import { useAppStore } from '../../store/app';
 import { useT } from '../../i18n';
 import type { MsgKey } from '../../i18n';
 import { api } from '../../lib/api';
-import { readCurrentTag, readTarget, writeWithConfirm } from '../../lib/ops';
+import { ntagPasswordAfterWrite, readCurrentTag, readTarget, writeWithConfirm } from '../../lib/ops';
 import { fileStamp, formatUid, kindLabel } from '../../lib/format';
 import { dumpOpenFilters, localDumpFilter } from '../../lib/fileFilters';
 import { dumpFileName, encodeDump } from '../backup/saveDump';
@@ -114,6 +115,7 @@ import {
   findBytes,
   formatUnits,
   groupWarnings,
+  hexPasswordAfterWrite,
   incrementRange,
   initializeImage,
   isValidNtagPassword,
@@ -154,6 +156,7 @@ const REGION_MSG: Record<string, MsgKey> = {
   user: 'hex.region.user',
   data: 'hex.region.data',
   dynlock: 'hex.region.dynlock',
+  counter: 'hex.region.counter',
   config: 'hex.region.config',
   password: 'hex.region.password',
   trailer: 'hex.region.trailer',
@@ -179,6 +182,7 @@ const WARN_MSG: Record<PlanWarningCode, MsgKey> = {
   LOCKED: 'hex.warn.LOCKED',
   KEY_A_UNKNOWN: 'hex.warn.KEY_A_UNKNOWN',
   FELICA_MC: 'hex.warn.FELICA_MC',
+  COUNTER: 'hex.warn.COUNTER',
 };
 
 const DENIED_MSG: Record<DeniedHint, MsgKey> = {
@@ -947,6 +951,7 @@ function HexEditor(sh: Shared) {
       if (hp.excluded.keyA.length) details.push(t('hex.excl.keyA', { list: rangeText(hp.excluded.keyA) }));
       if (hp.excluded.invalid.length) details.push(t('hex.excl.invalid', { list: rangeText(hp.excluded.invalid) }));
       if (hp.excluded.otp.length) details.push(t('hex.excl.otp', { list: unitsText(hp.excluded.otp) }));
+      if (hp.excluded.counter.length) details.push(t('hex.excl.counter', { list: unitsText(hp.excluded.counter) }));
       if (hp.notCopied.protected.length) details.push(t('hex.cf.notCopiedProtected', { list: unitsText(hp.notCopied.protected) }));
       if (hp.notCopied.unread.length) details.push(t('hex.cf.notCopiedUnread', { list: unitsText(hp.notCopied.unread) }));
       for (const g of groupWarnings(hp.plan)) {
@@ -995,13 +1000,27 @@ function HexEditor(sh: Shared) {
         target: { kind, uid: targetUid, other: hp.mode === 'copy' },
         reactivateAfter: hp.reactivate,
         keepUnitsOnFailure: keepUnits,
+        // A new PWD in this write: the re-read uses it, never `pw` (ops.readbackOptions).
         readOptions: pw ? { ntagPassword: pw } : {},
       });
+      // D16 review RAW-1 (AUTHLIM): the write changed the password - the field follows
+      // it, so the next read / write does not send the old one (a wrong try on the tag).
+      // Review N1: the re-read is "read with the password" only when it sent one (not
+      // when it is unknown whether the PWD page was written - the result says that).
       const d = useAppStore.getState().doc;
       const nowThisTag = !!d && d.source.type === 'card' && sameUid(d.source.uid, targetUid);
-      if (res && pw && nowThisTag && d!.original.readAt !== readAtBefore) {
-        // Re-read with the password after the write: this document was read with it.
-        sh.setPwReadAt(d!.original.readAt);
+      const after = hexPasswordAfterWrite({
+        pw,
+        wrote: !!res,
+        pwAfter: res && pw ? ntagPasswordAfterWrite(req, res) : undefined,
+        rereadAt: nowThisTag && d!.original.readAt !== readAtBefore ? d!.original.readAt : null,
+      });
+      if (after.password !== null) {
+        sh.setPassword(after.password);
+        sh.setPwUid(targetUid);
+      }
+      if (after.pwReadAt !== null) {
+        sh.setPwReadAt(after.pwReadAt);
         sh.setPwUid(targetUid);
       }
       if (res && hp.mode === 'copy' && nowThisTag) {
@@ -1129,6 +1148,7 @@ function HexEditor(sh: Shared) {
     if (ex.keyA.length) exNotes.push(t('hex.excl.keyA', { list: rangeText(ex.keyA) }));
     if (ex.invalid.length) exNotes.push(t('hex.excl.invalid', { list: rangeText(ex.invalid) }));
     if (ex.otp.length) exNotes.push(t('hex.excl.otp', { list: unitsText(ex.otp) }));
+    if (ex.counter.length) exNotes.push(t('hex.excl.counter', { list: unitsText(ex.counter) }));
   }
 
   const blockText = (b: WriteBlock): string => {
@@ -1354,6 +1374,24 @@ function HexEditor(sh: Shared) {
               {denied.button ? (
                 <Button size="sm" icon={isMifare(kind) ? KeyRound : ScanLine} disabled={!!actions.readBlock || !actions.pwValid || lockedUi} onClick={() => void actions.read()}>
                   {denied.button}
+                </Button>
+              ) : null}
+              {hint === 'ntagWrongPw' && doc.source.type === 'card' ? (
+                // 2026-11-22: a refused password is kept (shared with the commands) and never sent to this tag
+                // again; the operator clears it when it was refused by mistake (a lost answer).
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-testid="hex-forget-pw"
+                  disabled={lockedUi}
+                  onClick={() =>
+                    void api
+                      .forgetRefusedPasswords(doc.original.uid)
+                      .then(() => toast({ tone: 'ok', title: t('hex.denied.forgotPw') }))
+                      .catch((e: unknown) => toast({ tone: 'danger', title: t('hex.denied.forgetPwFailed'), detail: e instanceof Error ? e.message : String(e) }))
+                  }
+                >
+                  {t('hex.denied.forgetPw')}
                 </Button>
               ) : null}
             </div>
@@ -1767,13 +1805,15 @@ function InitModal({
   const m: InitMode = isMifare(kind) && !mifareHasNdef ? 'zero' : mode;
   const body = isNtag(kind)
     ? t('hex.init.bodyNtag')
-    : isFelica(kind)
-      ? t('hex.init.bodyFelica')
-      : !mifareHasNdef
-        ? t('hex.init.mifareNoNdef')
-        : m === 'ndef'
-          ? t('hex.init.bodyMifareNdef')
-          : t('hex.init.bodyMifareZero');
+    : isNtag203(kind)
+      ? t('hex.init.bodyNtag203')
+      : isFelica(kind)
+        ? t('hex.init.bodyFelica')
+        : !mifareHasNdef
+          ? t('hex.init.mifareNoNdef')
+          : m === 'ndef'
+            ? t('hex.init.bodyMifareNdef')
+            : t('hex.init.bodyMifareZero');
   return (
     <Modal
       open={open}

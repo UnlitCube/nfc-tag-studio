@@ -10,11 +10,17 @@
 // Windows is the primary target (frozen call list in docs/research/pcsc.md).
 // The pcsclite / PCSC.framework paths use the same call shapes with the ANSI
 // ("A") entry points and are best-effort (mac / Linux are secondary).
+// D16 (2026-11-22) adds connectDirect (SCARD_SHARE_DIRECT) and control
+// (SCardControl) for the Sony PaSoRi 4.0 raw session; SCardControl is bound on
+// Windows only.
 
 import type KoffiModule from 'koffi';
 import {
   SCARD_SCOPE_SYSTEM,
   SCARD_SHARE_SHARED,
+  SCARD_SHARE_DIRECT,
+  SCARD_PROTOCOL_UNDEFINED,
+  SCARD_E_UNSUPPORTED_FEATURE,
   SCARD_PROTOCOL_T0_OR_T1,
   SCARD_LEAVE_CARD,
   SCARD_STATE_UNAWARE,
@@ -42,6 +48,19 @@ export interface Winscard {
   getStatusChange(ctx: Handle, timeoutMs: number, names: string[]): { rv: number; states: ReaderState[] };
   connect(ctx: Handle, reader: string): { rv: number; hCard: Handle; activeProtocol: number };
   transmit(hCard: Handle, apdu: Uint8Array, activeProtocol: number): { rv: number; resp: Uint8Array };
+  /**
+   * D16 (2026-11-22): SCardConnect with SCARD_SHARE_DIRECT and no protocol - a
+   * handle to the reader itself (works with no card), used only for SCardControl.
+   */
+  connectDirect(ctx: Handle, reader: string): { rv: number; hCard: Handle; activeProtocol: number };
+  /**
+   * D16: SCardControl(hCard, code, data) - the reader's escape channel. Returns the
+   * rv and the output bytes (a PC/SC failure is an rv, not a throw; index.ts also
+   * catches a native fault). Windows only: on pcsc-lite /
+   * PCSC.framework it is not bound (DWORD is 8 bytes on Linux x64 and macOS exports
+   * an older SCardControl) and returns SCARD_E_UNSUPPORTED_FEATURE.
+   */
+  control(hCard: Handle, code: number, data: Uint8Array): { rv: number; resp: Uint8Array };
   disconnect(hCard: Handle, disposition?: number): number;
   unload(): void;
 }
@@ -147,6 +166,20 @@ export async function loadWinscard(): Promise<Winscard> {
     koffi.inout(koffi.pointer('uint32')),
   ]);
   const fnDisconnect = bind('SCardDisconnect', ['uintptr_t', 'uint32']);
+  // SCardControl(hCard, dwControlCode, lpInBuffer, cbInBufferSize, lpOutBuffer,
+  // cbOutBufferSize, lpBytesReturned). Bound on Windows only (see Winscard.control):
+  // an unresolved symbol here would make the whole PC/SC backend "unavailable".
+  const fnControl = win
+    ? bind('SCardControl', [
+        'uintptr_t',
+        'uint32',
+        'uint8 *',
+        'uint32',
+        koffi.out(koffi.pointer('uint8')),
+        'uint32',
+        koffi.out(koffi.pointer('uint32')),
+      ])
+    : null;
 
   return {
     establishContext() {
@@ -201,6 +234,24 @@ export async function loadWinscard(): Promise<Winscard> {
         fnConnect(ctx, reader, SCARD_SHARE_SHARED, SCARD_PROTOCOL_T0_OR_T1, hOut, protoOut),
       );
       return { rv, hCard: hOut[0] ?? 0, activeProtocol: (protoOut[0] ?? 0) >>> 0 };
+    },
+
+    connectDirect(ctx, reader) {
+      const hOut: Handle[] = [0];
+      const protoOut: number[] = [0];
+      const rv = normalizeRv(
+        fnConnect(ctx, reader, SCARD_SHARE_DIRECT, SCARD_PROTOCOL_UNDEFINED, hOut, protoOut),
+      );
+      return { rv, hCard: hOut[0] ?? 0, activeProtocol: (protoOut[0] ?? 0) >>> 0 };
+    },
+
+    control(hCard, code, data) {
+      if (!fnControl) return { rv: SCARD_E_UNSUPPORTED_FEATURE, resp: new Uint8Array(0) };
+      const recv = new Uint8Array(MAX_RECV);
+      const lenRef: number[] = [0];
+      const rv = normalizeRv(fnControl(hCard, code >>> 0, data, data.length, recv, MAX_RECV, lenRef));
+      const len = Math.max(0, Math.min(lenRef[0] ?? 0, MAX_RECV));
+      return { rv, resp: recv.slice(0, len) };
     },
 
     transmit(hCard, apdu, activeProtocol) {

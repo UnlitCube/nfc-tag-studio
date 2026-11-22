@@ -14,7 +14,7 @@ const root = path.resolve(__dirname, '..');
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nfc-smoke-'));
 try {
   const tsc = require.resolve('typescript/bin/tsc');
-  const files = ['src/shared/felica.ts', 'src/shared/tag/ntag.ts', 'src/shared/tag/plan.ts', 'src/shared/tags.ts', 'src/shared/hex.ts', 'src/shared/types.ts'];
+  const files = ['src/shared/felica.ts', 'src/shared/tag/ntag.ts', 'src/shared/tag/plan.ts', 'src/shared/tags.ts', 'src/shared/hex.ts', 'src/shared/types.ts', 'src/shared/cli.ts', 'src/shared/tag/risk.ts'];
   execFileSync(
     process.execPath,
     [tsc, '--rootDir', 'src/shared', '--outDir', outDir, '--module', 'commonjs', '--target', 'es2020', '--moduleResolution', 'node', '--skipLibCheck', '--esModuleInterop', ...files],
@@ -26,6 +26,8 @@ try {
   const { factoryImage, specFor, ntagPages, imageSize, kindFromCc, kindFromVersion, kindFromFelicaSystemCode, FELICA_LITE_S_SYSTEM_CODE } = require(path.join(outDir, 'tags.js'));
   const { bytesToHex, hexToBytes } = require(path.join(outDir, 'hex.js'));
   const { planWrites } = require(path.join(outDir, 'tag', 'plan.js'));
+  const { EXIT_CODES, wroteOf, writeCodeOf } = require(path.join(outDir, 'cli.js'));
+  const { classifyWriteRisk } = require(path.join(outDir, 'tag', 'risk.js'));
 
   let pass = 0;
   const fails = [];
@@ -122,6 +124,56 @@ try {
     ok('NTAG config factory AUTH0=0xFF', cfg.auth0 === 0xff);
     ok('NTAG config factory PROT=false CFGLCK=false', cfg.prot === false && cfg.cfgLock === false);
     ok('NTAG config factory strongModulation=true', cfg.strongModulation === true);
+  }
+
+  // --- NTAG203 (2026-11-22): the Type 2 rules without CFG / PWD. Page 40 lock bits per
+  //     the NXP NTAG203 data sheet Rev. 3.0 Fig 7; page 41 = the one-way counter ---
+  {
+    const img203 = factoryImage('NTAG203', NUID);
+    ok('NTAG203 image size 168', imageSize('NTAG203') === 168);
+    ok('NTAG203 factory -> no locked pages', readNtagLockState('NTAG203', img203).lockedPages.length === 0);
+    const d = Uint8Array.from(img203);
+    d[40 * 4] = 0x02; // byte 0 bit 1 = pages 16-19
+    const st = readNtagLockState('NTAG203', d);
+    ok('NTAG203 dyn byte0 bit1 locks pages 16-19 only', eq(st.lockedPages, [16, 17, 18, 19]) && st.blockLocked === false);
+    const c = Uint8Array.from(img203);
+    c[40 * 4 + 1] = 0x10; // byte 1 bit 4 = the counter
+    ok('NTAG203 dyn byte1 bit4 locks the counter page 41', eq(readNtagLockState('NTAG203', c).lockedPages, [41]));
+    const base = { kind: 'NTAG203', uid: '04A1B2C3D4E5F6', data: img203, unitStatus: new Array(42).fill('ok'), readAt: 0 };
+    const user = Uint8Array.from(img203);
+    user[10 * 4] = 0xa5;
+    ok('NTAG203 user page planned', eq(planWrites('NTAG203', base, user, { includeProtected: false }).writes.map((w) => w.unit), [10]));
+    const cnt = Uint8Array.from(img203);
+    cnt[41 * 4] = 0x05;
+    const risk = classifyWriteRisk('NTAG203', base, cnt);
+    ok('NTAG203 counter start value -> protected + irreversible', risk.protectedUnits.includes(41) && risk.irreversible.some((x) => x.unit === 41 && x.code === 'COUNTER'));
+  }
+
+  // --- the command's public promise (D17-D20, src/shared/cli.ts): 0 done / 20-23 partly written / else nothing ---
+  {
+    const res = (o) => ({ uid: '04', written: [], failed: [], verified: true, mismatched: [], aborted: null, notAttempted: [], ...o });
+    const lifted = res({ written: [4], aborted: 'CARD_REMOVED', notAttempted: [5] });
+    const unverified = res({ written: [4], verified: false, aborted: 'CARD_REMOVED' });
+    ok('cli exit: written all -> all / no error', wroteOf(res({ written: [4, 5] }), {}) === 'all' && writeCodeOf(res({ written: [4, 5] }), {}) === null);
+    ok('cli exit: lifted midway -> partial / 20', wroteOf(lifted, {}) === 'partial' && EXIT_CODES[writeCodeOf(lifted, {})] === 20);
+    // 2026-11-22 review: lifted while the FIRST unit was sent - it may be on the tag, never "nothing written" (19).
+    const cutFirst = res({ failed: [{ unit: 4, error: 'CARD_REMOVED' }], aborted: 'CARD_REMOVED', notAttempted: [5] });
+    ok('cli exit: lifted during the first unit -> partial / 20', wroteOf(cutFirst, {}) === 'partial' && EXIT_CODES[writeCodeOf(cutFirst, {})] === 20);
+    ok('cli exit: read-back differs -> 21', EXIT_CODES[writeCodeOf(res({ written: [4], verified: false, mismatched: [4] }), {})] === 21);
+    ok('cli exit: lifted before verify -> all / 22', wroteOf(unverified, {}) === 'all' && EXIT_CODES[writeCodeOf(unverified, {})] === 22);
+    ok('cli exit: unknown write error -> 23', EXIT_CODES[writeCodeOf(null, { unknown: true })] === 23);
+    ok('cli exit: refusals are never 20-23', [EXIT_CODES.UID_MISMATCH, EXIT_CODES.PROTECTED_UNIT, EXIT_CODES.IRREVERSIBLE, EXIT_CODES.WRITE_FAILED].every((c) => c < 20 || c > 23));
+    // An NTAG213 static lock bit (page 2 byte 2) is irreversible: the command needs --allow-irreversible.
+    const base = factoryImage('NTAG213', NUID);
+    const img = { kind: 'NTAG213', uid: '04A1B2C3D4E5F6', data: base, unitStatus: new Array(45).fill('ok') };
+    const edited = Uint8Array.from(base);
+    edited[2 * 4 + 2] |= 0x10;
+    const risk = classifyWriteRisk('NTAG213', img, edited);
+    ok('cli risk: NTAG static lock bit -> protected + irreversible', risk.protectedUnits.includes(2) && risk.irreversible.some((x) => x.unit === 2));
+    const user = Uint8Array.from(base);
+    user[10 * 4] = 0xa5;
+    const r2 = classifyWriteRisk('NTAG213', img, user);
+    ok('cli risk: a user page is neither', r2.protectedUnits.length === 0 && r2.irreversible.length === 0);
   }
 
   console.log(`\nsmoke-logic: ${pass} passed, ${fails.length} failed`);

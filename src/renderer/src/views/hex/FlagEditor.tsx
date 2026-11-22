@@ -25,17 +25,19 @@ import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { KeyRound, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import type { TagKind } from '@shared/tags';
-import { isFelica, isMifare, isNtag, mifareIsTrailer, mifareSectorOfBlock, ntagPages, specFor } from '@shared/tags';
+import { isFelica, isMifare, isNtag, isNtag203, mifareIsTrailer, mifareSectorOfBlock, ntagPages, specFor } from '@shared/tags';
 import type { AccessBits } from '@shared/tags';
-import { buildNtagConfigWrites, buildNtagLockUserAreaWrites, buildNtagPasswordWrites, buildTrailer, readNtagConfig } from '@shared/tag';
+import { buildNtagConfigWrites, buildNtagLockUserAreaWrites, buildNtagPasswordWrites, buildTrailer, readNtagConfig, readNtagLockState } from '@shared/tag';
 import type { NtagConfig } from '@shared/tag';
 import { decodeFelicaMc, encodeFelicaMc, felicaBlockName } from '@shared/felica';
 import type { UnitWrite } from '@shared/types';
 import { Badge, Button, Callout, Card, Checkbox, Field, HelpTip, Select, Switch, TextInput } from '../../components/ui';
 import { useAppStore } from '../../store/app';
+import { protectionTakesEffectNextRead } from '../../lib/readerState';
+import { ntag203CounterBytes, type2LockBytes } from '../../lib/type2';
 import { useT } from '../../i18n';
 import type { MsgKey, TFunc } from '../../i18n';
-import { newNtagPasswordProblem, ntagCfgLockConflict, ntagPasswordEdited, ntagProtectionOn } from './model';
+import { newNtagPasswordProblem, ntagCcReadProtected, ntagCfgLockConflict, ntagPasswordEdited, ntagProtectionOn } from './model';
 import type { NewPasswordProblem } from './model';
 
 /** Apply unit writes onto a copy of the image. */
@@ -81,6 +83,8 @@ function useApplyFailed(t: TFunc): (e: unknown) => void {
 export function FlagEditor(props: FlagEditorProps) {
   const t = useT();
   if (isNtag(props.kind)) return <NtagFlags {...props} t={t} />;
+  // NTAG203: no CFG / password pages - the lock and counter state only (no controls).
+  if (isNtag203(props.kind)) return <Ntag203Flags {...props} t={t} />;
   if (isMifare(props.kind)) return <MifareFlags {...props} t={t} />;
   if (isFelica(props.kind)) return <FelicaFlags {...props} t={t} />;
   return null;
@@ -270,6 +274,17 @@ function NtagFlags(props: Inner) {
             {ntagProtectionOn(kind, arming ?? cfg.auth0) ? t('flags.ntag.protFrom', { n: arming ?? cfg.auth0 }) : t('flags.ntag.protOff')}
           </span>
         </FlagRow>
+        {/* 2026-11-22 review F1: read protection from page 3 or lower hides the CC, so a
+            storage reader can no longer tell the tag's type - not even a PaSoRi 4.0
+            (its identification is storage only), and an unidentified tag is not read.
+            "May not": a READ that runs past AUTH0 wraps instead of being refused
+            (measured 2026-11-22 with AUTH0 = 0x10), so with AUTH0 = 3 the UID pages
+            should still read in a session (not measured). */}
+        {ntagCcReadProtected(kind, cfg.prot, arming ?? cfg.auth0) ? (
+          <p className="small flags-danger-text" data-testid="flags-cc-protected">
+            {t('flags.ntag.ccProtected', { n: arming ?? cfg.auth0 })}
+          </p>
+        ) : null}
 
         {/* Which password protects the tag (R-UX-5). */}
         {panelAuth0 !== null && protectedEditable && !cfgLockedOnTag ? (
@@ -360,6 +375,49 @@ function NtagFlags(props: Inner) {
           </>
         ) : null}
         {protectedEditable ? <p className="small muted">{t('flags.reactivate')}</p> : null}
+      </div>
+    </Card>
+  );
+}
+
+// --- NTAG203 -----------------------------------------------------------------
+
+const hexBytes = (bytes: readonly number[]) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+
+/**
+ * NTAG203 (2026-11-22): it has no CFG0 / CFG1 / PWD / PACK, so there is nothing to
+ * set here - no password, AUTH0, AUTHLIM, mirror, NFC counter or CFGLCK controls.
+ * Shown instead: the static lock (page 2), the dynamic lock (page 40) and the
+ * one-way counter (page 41) as they are in the document. Changing any of them is
+ * irreversible and goes through the grid (protected areas, advanced mode).
+ */
+function Ntag203Flags(props: Inner) {
+  const { kind, data, t } = props;
+  const locks = type2LockBytes(kind, data);
+  const counter = ntag203CounterBytes(kind, data);
+  // Which pages the bits lock: the shared decoder (the NTAG203 data sheet's bit assignment).
+  const lockedPages = useMemo(() => readNtagLockState(kind, data).lockedPages, [kind, data]);
+  if (!locks || !counter) return null;
+  const badge = (set: boolean) => <Badge tone={set ? 'warn' : 'ok'}>{set ? t('flags.ntag203.set') : t('flags.ntag203.none')}</Badge>;
+  return (
+    <Card title={<><SlidersHorizontal size={16} aria-hidden /> {t('flags.title')}</>}>
+      <div className="stack" data-testid="flags-ntag203">
+        <p className="small muted">{t('flags.ntag203.hint')}</p>
+        <FlagRow label={t('flags.ntag203.static')} help={t('flags.ntag203.staticHelp')}>
+          <span className="mono" data-testid="flags-ntag203-static">{hexBytes(locks.staticLock)}</span>
+          {badge(locks.staticSet)}
+        </FlagRow>
+        <FlagRow label={t('flags.ntag203.dynamic')} help={t('flags.ntag203.dynamicHelp')}>
+          <span className="mono" data-testid="flags-ntag203-dynamic">{hexBytes(locks.dynamicLock)}</span>
+          {badge(locks.dynamicSet)}
+        </FlagRow>
+        <FlagRow label={t('flags.ntag203.locked')} help={t('flags.ntag203.lockedHelp')}>
+          <span className="mono" data-testid="flags-ntag203-locked">{lockedPages.length ? lockedPages.join(', ') : t('flags.ntag203.lockedNone')}</span>
+        </FlagRow>
+        <FlagRow label={t('flags.ntag203.counter')} help={t('flags.ntag203.counterHelp')}>
+          <span className="mono" data-testid="flags-ntag203-counter">{hexBytes(counter)}</span>
+        </FlagRow>
+        <p className="small muted">{t('flags.ntag203.edit')}</p>
       </div>
     </Card>
   );
@@ -467,6 +525,8 @@ function FelicaFlags(props: Inner) {
   // Write protection already latched on the tag is one-way: it cannot be cleared.
   const mcOnTag = useMemo(() => decodeFelicaMc(original.subarray(mcUnit * 16, mcUnit * 16 + 16)), [original, mcUnit]);
   const disabled = !protectedEditable || busy;
+  // A Sony PaSoRi 4.0 latches the write protection on the next connection (no lifting the tag).
+  const nextRead = useAppStore((st) => protectionTakesEffectNextRead(st.reader, kind));
 
   function setWritable(block: number, v: boolean) {
     if (disabled) return;
@@ -482,7 +542,7 @@ function FelicaFlags(props: Inner) {
       <div className="stack">
         <p className="small muted">{t('flags.felica.hint')}</p>
         <ProtectedGate {...props} />
-        <Callout tone="warn">{t('flags.felica.warn')}</Callout>
+        <Callout tone="warn">{t(nextRead ? 'flags.felica.warnNext' : 'flags.felica.warn')}</Callout>
         <div className="flags-felica-grid">
           {mc.writable.map((w, block) => (
             <Checkbox

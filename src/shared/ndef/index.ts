@@ -21,3 +21,9 @@ export { wrapNdefTlv, scanType2Tlvs, type2Capacity, buildType2UserArea, defaultC
 
 // MIFARE Classic NDEF (MAD-directed) read and write planning.
 export { extractMifareNdef, buildMifareNdefWrites } from './mifare';
+
+// What NDEF a tag image carries, and the NDEF write planned against the tag being
+// written (moved from the renderer's views/ndef/ndefPages.ts on 2026-11-22 so the
+// NDEF editor and the `nfcts` commands share it; design-cli §9.1).
+export { supportsNdef, mifareNdefBlocks, type2NdefAreaBytes, tlvCapacity, readImageNdef, planNdefWrite } from './writePlan';
+export type { ImageNdef, NdefPlanError, NdefWritePlan } from './writePlan';

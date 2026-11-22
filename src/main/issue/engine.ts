@@ -39,6 +39,31 @@
 //    is logged with A's values and announced on B's 'remove-card' message (R-ISSUE-5).
 //    A CSV row of a retired tag goes to the next tag (the half-written one is unusable).
 //  - A stop pressed while a tag is being checked is honoured before writing (R-ISSUE-7).
+//
+// And by the `nfcts issue` command (design-cli §5.4, 2026-11-22):
+//  - issueOnce issues ONE tag per call (the tag on the reader, or the next one placed
+//    within waitMs; placement 'new' = the screen's rule, never the tag there at the
+//    start). It shares prepareJob (the log's numbers) and issueOne with start/run,
+//    reports a code (not only text), awaits onBeforeWrite right before the first
+//    unit is sent (the CLI records its pending reservation there), and retires a
+//    half-written tag's number at once (no "same tag again" across calls).
+//  - issueOnce never touches the screen's state: its events go to opts.onEvent only
+//    (not deps.emit, not getState().last), it does not save the last run (runStore)
+//    and does not count into `issued`. While one is running, start() is BUSY, and
+//    while a run is going, issueOnce is BUSY (the window's "gui-issuing").
+//
+// And by the 2026-11-22 review of the command:
+//  - issueOnce neither reads nor writes the screen's in-memory progress (`progress`):
+//    the command's numbers and rows are its own (cli-issue-progress.json, or the
+//    caller's row). Before, the window's engine lifted a request.row call to the row
+//    of the previous call (ROWS_EXHAUSTED from the 2nd call) and mixed the CSV rows
+//    of the screen and the command. The issue log still decides the numbers.
+//  - start() continues the rows of a job id only for the SAME CSV (rowsKey): a template
+//    issued again with another CSV starts at the row the screen gives.
+//  - start() also asks deps.cliReservation (cli-issue-progress.json) for the job id:
+//    the command's next number counts, and a number the command was writing when it
+//    ended (pending, not settled in the log) stops the run before it starts, with
+//    the reason (the screen never hands that number to another tag).
 import type {
   CardInfo,
   ErrorCode,
@@ -55,7 +80,7 @@ import type {
 } from '@shared/types';
 import type { IssueState as ApiIssueState } from '@shared/api';
 import type { IssueContext } from '@shared/schema/types';
-import { factoryImage, isFelica, isMifare, isNtag, specFor, type TagKind } from '@shared/tags';
+import { factoryImage, isFelica, isMifare, isNtag, isNtag203, isType2, specFor, type TagKind } from '@shared/tags';
 import { encodeSchema, buildSchemaWrites, expandDraft, SchemaValueError } from '@shared/schema';
 import { encodeDrafts, buildType2UserArea, buildMifareNdefWrites, describeDraft, NdefError } from '@shared/ndef';
 import { isBlankDataArea, buildNtagPasswordWrites } from '@shared/tag';
@@ -65,6 +90,7 @@ import { OpError } from '../errors';
 import type { IssueLog } from '../services/issuelog';
 import { codeText, detailFor, formatUidText, issueText, kindText } from './messages';
 import { summarizeJob, type IssueStopReason, type SavedIssueRun } from './saved-run';
+import type { IssueOnceOptions, IssueOnceReason, IssueOnceResult, IssueOnceRunner } from './once-types';
 
 /** Where the last run is kept across app restarts (services/issuerun.ts). */
 export interface IssueRunPersistence {
@@ -87,15 +113,28 @@ export interface IssueEngineDeps {
   removalSettleMs?: number;
   /** Saves the last run (and restores it when the engine is created). Optional (tests). */
   runStore?: IssueRunPersistence;
+  /**
+   * The `nfcts issue` command's progress for a job id (= template id), from
+   * userData/cli-issue-progress.json (services/cliprogress.ts reservationOf): the
+   * number its next tag gets and the number of a reservation it left unsettled
+   * (pending: it ended while writing). start() consults it before the run (the
+   * screen's [テンプレートで発行する] and "resume"). Rejects when the file cannot be
+   * read: the run does not start. Not set = not consulted (tests, the command's
+   * own engine).
+   */
+  cliReservation?: (jobId: string) => Promise<{ next: number | null; pendingSeq: number | null }>;
 }
 
 export type IssueState = ApiIssueState;
 
-export interface IssueEngine {
+export interface IssueEngine extends IssueOnceRunner {
   start(job: IssueJob): void;
   /** Ask the run to stop. The tag being written is finished first. */
   stop(): void;
-  /** stop() and wait (up to timeoutMs) until the run loop has ended - used on quit. */
+  /**
+   * stop() and wait (up to timeoutMs) until the run loop has ended - used on quit.
+   * Also waits for an issueOnce in flight (its own signal stops it before writing).
+   */
   stopAndWait(timeoutMs?: number): Promise<void>;
   /**
    * running / job / issued (this run) / last event. Before any run in this
@@ -105,7 +144,34 @@ export interface IssueEngine {
   getState(): IssueState;
   /** Preview the value that the next tag will receive, without a card. */
   preview(job: IssueJob): IssuePreview;
+  /** One tag (the `nfcts issue` command). Rejects BUSY while a run (or another issueOnce) is going. */
+  issueOnce(job: IssueJob, opts: IssueOnceOptions): Promise<IssueOnceResult>;
 }
+
+/**
+ * What issueOnce passes to opts.onBeforeWrite: the contract's fields plus the units
+ * about to be written, in write order (the command reports them as `write.planned`
+ * and in its 'writing' progress line). Not in the contract type: read it with
+ * beforeWriteUnits().
+ */
+export interface BeforeWriteInfo {
+  uid: string;
+  seq: number | null;
+  rowIndex: number | null;
+  units: number[];
+}
+
+/** The units of an onBeforeWrite call from this engine ([] from another runner). */
+export function beforeWriteUnits(p: { uid: string; seq: number | null; rowIndex: number | null }): number[] {
+  const u = (p as Partial<BeforeWriteInfo>).units;
+  return Array.isArray(u) ? u.filter((x) => typeof x === 'number') : [];
+}
+
+/**
+ * --wait 0 still waits this long for a tag already on the reader to be identified
+ * (the service's retries are 300 / 600 / 1200 ms; design-cli §2.6).
+ */
+export const IDENTIFY_GRACE_MS = 3500;
 
 /**
  * A PC/SC context that dies (service restart, sleep / resume, USB reset) reports
@@ -137,6 +203,23 @@ interface TagResult {
   fatal?: boolean;
   /** A half-written tag's number was retired while handling this tag (shown with its result). */
   voidNote?: string | null;
+  /** The code of the failure / skip (issueOnce reports it; the screen shows the text). */
+  code?: ErrorCode | null;
+  /** Why it was skipped / not issued (issueOnce). */
+  reason?: IssueOnceReason | null;
+  /** The writeTag result when a write was attempted. */
+  write?: WriteResult | null;
+  /** writeTag rejected with an OpError (before the first unit, by contract). */
+  rejected?: boolean;
+  /** writeTag threw something that is not an OpError (may have written). */
+  unknown?: boolean;
+}
+
+/** issueOnce in progress: where its events go, its hook, the numbers it retired. */
+interface OnceScope {
+  emit?: (e: IssueEvent) => void;
+  onBeforeWrite?: IssueOnceOptions['onBeforeWrite'];
+  voided: number[];
 }
 
 /** The number (and CSV row) a half-written tag keeps until the same tag comes back (or another tag takes it). */
@@ -164,8 +247,16 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
   let running = false;
   let runPromise: Promise<void> | null = null;
   let reserved: Reservation | null = null;
-  /** Progress of jobs run in this session, by id: a restart of the same id continues (ISSUE-3). `issued` = job total. */
-  const progress = new Map<string, { next: number; rowIndex: number; issued: number }>();
+  /**
+   * Progress of the screen's runs in this session, by id: a restart of the same id
+   * continues (ISSUE-3). `issued` = job total. `rowsKey` = rowsKeyOf the CSV the rows
+   * belong to (undefined = not known: the run restored from an earlier session).
+   * Never read or written by issueOnce (the command keeps its own).
+   */
+  const progress = new Map<string, { next: number; rowIndex: number; issued: number; rowsKey?: string }>();
+  /** Set while issueOnce runs (its events / hook); null for start/run. */
+  let once: OnceScope | null = null;
+  let oncePromise: Promise<unknown> | null = null;
 
   const L = (): LanguageSetting => deps.lang?.() ?? 'ja';
 
@@ -179,6 +270,17 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
   }
 
   function emit(e: IssueEvent): void {
+    if (once) {
+      // issueOnce: never the screen's channel / state. Jobs pass through summarizeJob (no secrets).
+      const out: IssueEvent =
+        e.type === 'started' ? { ...e, job: summarizeJob(e.job) } : e.type === 'stopped' ? { ...e, job: e.job ? summarizeJob(e.job) : null } : e;
+      try {
+        once.emit?.(out);
+      } catch {
+        // a progress listener must not break issuing
+      }
+      return;
+    }
     last = e;
     deps.emit(e);
   }
@@ -186,7 +288,8 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
   // --- values ------------------------------------------------------------------
 
   function placeholderUid(kind: TagKind): string {
-    return isNtag(kind) ? '04000000000000' : isMifare(kind) ? '00000000' : '0000000000000000';
+    // NFC Forum Type 2 (NTAG21x, NTAG203): 7-byte UID.
+    return isType2(kind) ? '04000000000000' : isMifare(kind) ? '00000000' : '0000000000000000';
   }
 
   function contextFor(j: IssueJob, uid: string | null): IssueContext {
@@ -234,7 +337,8 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
       const expanded = j.template.records.map((r) => expandDraft(r, ctx));
       const message = encodeDrafts(expanded);
       let writes: UnitWrite[];
-      if (isNtag(kind)) {
+      if (isType2(kind)) {
+        // NTAG21x and NTAG203: the NDEF TLV area from page 4 (an NTAG203 is NOT a MIFARE layout).
         const area = buildType2UserArea(kind, message);
         writes = [];
         const spec = specFor(kind);
@@ -279,11 +383,11 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
         const schema = j.template.schema;
         const { bytes } = encodeSchema(schema, contextFor(j, placeholderUid(j.kind)));
         // The raw layout does not depend on the tag's contents (an NDEF area on MIFARE does: MAD).
-        if (schema.area.mode === 'raw' || isNtag(j.kind)) buildSchemaWrites(schema, j.kind, blank, bytes);
+        if (schema.area.mode === 'raw' || isType2(j.kind)) buildSchemaWrites(schema, j.kind, blank, bytes);
       } else {
         const ctx = contextFor(j, placeholderUid(j.kind));
         const message = encodeDrafts(j.template.records.map((r) => expandDraft(r, ctx)));
-        if (isNtag(j.kind)) buildType2UserArea(j.kind, message);
+        if (isType2(j.kind)) buildType2UserArea(j.kind, message);
       }
       return null;
     } catch (err) {
@@ -364,6 +468,7 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
           : issueText('voidedNoSeq', lang, { uid });
     await append(entryFor(j, { uid: r.uid, kind: j.kind }, { seq: r.seq, values: { ...r.values }, result: 'skipped', message }));
     if (r.seq != null && j.sequence.next === r.seq) j.sequence.next += j.sequence.step;
+    if (once && r.seq != null) once.voided.push(r.seq);
     return message;
   }
 
@@ -533,11 +638,17 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     return j.options.mifareKeyIds && j.options.mifareKeyIds.length > 0 ? j.options.mifareKeyIds : undefined;
   }
 
-  async function skip(j: IssueJob, card: CardInfo, reason: Extract<IssueEvent, { type: 'skipped' }>['reason'], message: string): Promise<TagResult> {
+  async function skip(
+    j: IssueJob,
+    card: CardInfo,
+    reason: Extract<IssueEvent, { type: 'skipped' }>['reason'],
+    message: string,
+    code: ErrorCode | null = null,
+  ): Promise<TagResult> {
     const entry = entryFor(j, card, { seq: null, values: {}, result: 'skipped', message });
     await append(entry);
     emit({ type: 'skipped', entry, reason });
-    return { outcome: 'skipped', entry, message };
+    return { outcome: 'skipped', entry, message, code, reason: reason === 'source' ? null : reason };
   }
 
   async function fail(j: IssueJob, card: CardInfo | null, message: string, opts: { seq?: number | null; values?: Record<string, string>; partial?: boolean } = {}): Promise<TagResult> {
@@ -571,14 +682,14 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
 
     // 1. the source tag of a duplicate job is never written
     if (j.template.type === 'image' && j.template.sourceUid && sameUid(j.template.sourceUid, card.uid)) {
-      return skip(j, card, 'source', issueText('source', lang));
+      return skip(j, card, 'source', issueText('source', lang), 'INVALID_INPUT');
     }
     // 2. kind
     if (card.kind !== j.kind) {
       const message = card.kind
         ? issueText('wrongKind', lang, { actual: kindText(card.kind), expected: kindText(j.kind) })
         : issueText('unknownKind', lang, { expected: kindText(j.kind) });
-      return skip(j, card, 'wrong-kind', message);
+      return skip(j, card, 'wrong-kind', message, card.kind ? 'KIND_MISMATCH' : 'UNSUPPORTED_TAG');
     }
     const kind = j.kind;
     // 3. duplicate UID: anywhere in the issue log, not only this job (ISSUE-3)
@@ -597,7 +708,7 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
         const code = err instanceof OpError ? err.code : 'READ_FAILED';
         const message =
           code === 'CARD_REMOVED' ? issueText('removedBeforeWrite', lang) : `${codeText(code, lang, 'READ_FAILED')} ${issueText('notWritten', lang)}`;
-        return fail(j, card, message);
+        return { ...(await fail(j, card, message)), code };
       }
     }
     if (signal.aborted) throw new OpError('CANCELLED');
@@ -619,11 +730,12 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     } catch (err) {
       if (err instanceof TemplateError || (err instanceof SchemaValueError && (err.fieldId === '_area' || err.fieldId === '_template'))) {
         const r = await fail(j, card, describeBuildError(j, err, lang).message);
-        return { ...r, fatal: true };
+        return { ...r, fatal: true, code: 'INVALID_INPUT' };
       }
       // Depends on this tag (e.g. MIFARE not NDEF-formatted / too small): nothing written, try another tag.
       const detail = err instanceof Error ? detailFor(err.message, lang) : null;
-      return fail(j, card, detail ? issueText('tagBuild', lang, { detail }) : issueText('tagBuildNoDetail', lang));
+      const r = await fail(j, card, detail ? issueText('tagBuild', lang, { detail }) : issueText('tagBuildNoDetail', lang));
+      return { ...r, code: 'WRITE_FAILED' };
     }
     const { writes, values, seq } = built;
 
@@ -656,6 +768,17 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     // 9. write. A stop pressed while this tag was being checked is honoured here
     //    (R-ISSUE-7); from here on a stop waits for the write to finish.
     if (signal.aborted) throw new OpError('CANCELLED');
+    // issueOnce: the caller records "about to write" (CLI pending). From here on a
+    // stop no longer cuts the operation (the caller said it is writing).
+    if (once?.onBeforeWrite) {
+      const info: BeforeWriteInfo = { uid: card.uid, seq, rowIndex: j.rows ? j.rowIndex : null, units: req.writes.map((w) => w.unit) };
+      try {
+        await once.onBeforeWrite(info);
+      } catch {
+        // Nothing was sent: no log record (the tag is untouched), FILE_ERROR.
+        return { outcome: 'error', entry: null, message: joinText(issueText('beforeWriteFailed', lang), issueText('notWritten', lang)), code: 'FILE_ERROR' };
+      }
+    }
     emit({ type: 'writing', uid: card.uid, next: previewOf(jt) });
     let res: WriteResult;
     try {
@@ -670,16 +793,17 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
           values,
           partial: reservedHere, // a reserved tag stays half-written until rewritten
         });
-        return FATAL_CODES.has(err.code) ? { ...r, fatal: true } : r;
+        const out: TagResult = { ...r, code: err.code, rejected: true };
+        return FATAL_CODES.has(err.code) ? { ...out, fatal: true } : out;
       }
       // Not an OpError = not part of the contract (a bug): it may have written
       // something, so treat the tag as half-written (a retired number is cheaper
       // than two tags with the same number).
       const voidNote = other ? await retireReservation(j) : null;
       reserve(j, card.uid, values);
-      const message = `${codeText('WRITE_FAILED', lang)} ${partialText(j, lang)}`;
+      const message = joinText(codeText('WRITE_FAILED', lang), partialText(j, lang));
       const r = await fail(j, card, message, { seq, values, partial: true });
-      return { ...r, voidNote };
+      return { ...r, voidNote, code: 'INTERNAL', unknown: true };
     }
 
     const ok = (res.failed?.length ?? 0) === 0 && !res.aborted && res.verified !== false;
@@ -690,22 +814,23 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
       const voidNote = wrote && other ? await retireReservation(j) : null;
       if (wrote) reserve(j, card.uid, values);
       const halfWritten = wrote || reservedHere;
-      const message = `${writeFailureText(res, lang)} ${halfWritten ? partialText(j, lang) : issueText('notWritten', lang)}`;
+      const message = joinText(writeFailureText(res, lang), halfWritten ? partialText(j, lang) : issueText('notWritten', lang));
       const r = await fail(j, card, message, { seq: halfWritten ? seq : null, values, partial: halfWritten });
-      return { ...r, voidNote };
+      const code: ErrorCode = res.aborted ?? res.failed[0]?.error ?? 'VERIFY_FAILED';
+      return { ...r, voidNote, code, write: res };
     }
 
     // 10. success (the other tag's number is retired first: this tag carries the next one)
     const voidNote = other ? await retireReservation(j) : null;
     const entry = entryFor(j, card, { seq, values, result: 'ok', message: null });
     await append(entry);
-    issued += 1;
+    if (!once) issued += 1; // issueOnce does not count into the screen's run
     if (reservedHere) reserved = null;
     j.sequence.next += j.sequence.step;
     if (j.rows) j.rowIndex += 1;
-    emit({ type: 'success', entry, issued });
-    void persist(j, 'user'); // a crash / power loss still leaves "resume from here"
-    return { outcome: 'ok', entry, message: null, voidNote };
+    emit({ type: 'success', entry, issued: once ? 1 : issued });
+    if (!once) void persist(j, 'user'); // a crash / power loss still leaves "resume from here"
+    return { outcome: 'ok', entry, message: null, voidNote, code: null, write: res };
   }
 
   function reserve(j: IssueJob, uid: string, values: Record<string, string>): void {
@@ -713,6 +838,8 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
   }
 
   function partialText(j: IssueJob, lang: LanguageSetting): string {
+    // issueOnce retires the number at once (the 欠番 notice follows): no "place the same tag again".
+    if (once) return '';
     return usesSequence(j) ? issueText('partialSeq', lang, { seq: j.sequence.next }) : issueText('partialNoSeq', lang);
   }
 
@@ -816,7 +943,7 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     } finally {
       // A half-written tag's number is never handed out again after a stop.
       if (reserved) await retireReservation(j);
-      progress.set(j.id, { next: j.sequence.next, rowIndex: j.rowIndex, issued: base + issued });
+      progress.set(j.id, { next: j.sequence.next, rowIndex: j.rowIndex, issued: base + issued, rowsKey: rowsKeyOf(j.rows) });
       running = false;
       try {
         deps.nfc.setBusy(null);
@@ -829,30 +956,269 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     }
   }
 
+  // --- one tag per call (the `nfcts issue` command, design-cli §5.4) ----------------------
+
+  type TagWait = { card: CardInfo } | { code: ErrorCode };
+
+  function tagOnReader(s: ReaderStatus): boolean {
+    const st = cardStateOf(s);
+    return st === 'detecting' || st === 'ready' || st === 'unsupported' || st === 'error';
+  }
+
+  /** Why no tag came: the reader / service, an unidentifiable tag, or simply none. */
+  function noTagCode(s: ReaderStatus): ErrorCode {
+    if (s.service !== 'ok') return s.service === 'no-readers' ? 'NO_READER' : 'NO_SERVICE';
+    const st = cardStateOf(s);
+    if (st === 'no-reader') return 'NO_READER';
+    if (st === 'error') return s.cardError ?? 'CARD_UNRESPONSIVE';
+    if (st === 'unsupported') return s.cardError ?? 'UNSUPPORTED_TAG';
+    return 'NO_CARD';
+  }
+
+  /**
+   * The tag issueOnce writes: 'present-or-next' = the identified tag on the reader
+   * now (a tag still being identified gets IDENTIFY_GRACE_MS even with waitMs 0),
+   * else the next one placed within waitMs; 'new' = like run(): a tag on the reader
+   * must leave first (waitForTagGone), then the next one placed. waitMs bounds the
+   * whole wait. The caller's signal = CANCELLED; the deadline = noTagCode().
+   */
+  async function acquireTag(j: IssueJob, opts: IssueOnceOptions): Promise<TagWait> {
+    const outer = opts.signal;
+    if (outer.aborted) return { code: 'CANCELLED' };
+    const ctl = new AbortController();
+    let timedOut = false;
+    const onAbort = () => ctl.abort();
+    outer.addEventListener('abort', onAbort, { once: true });
+    let s = deps.nfc.getStatus();
+    let budget = Math.max(0, Number.isFinite(opts.waitMs) ? opts.waitMs : 0);
+    if (opts.placement === 'present-or-next' && readerUp(s) && tagOnReader(s)) budget = Math.max(budget, IDENTIFY_GRACE_MS);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctl.abort();
+    }, budget);
+    try {
+      if (!readerUp(s)) s = await waitStatus(ctl.signal, (x) => (readerUp(x) ? x : null), 100);
+      let cutoff: number | undefined;
+      if (opts.placement === 'new') {
+        if (cardStateOf(s) === 'absent') {
+          cutoff = Date.now() - 1;
+        } else {
+          const uid0 = s.card?.uid || null;
+          emit({ type: 'clear-reader', uid: uid0 ?? '' });
+          cutoff = await waitForTagGone(ctl.signal, uid0, (uid) => emit({ type: 'clear-reader', uid }));
+        }
+      }
+      emit({ type: 'waiting', next: previewOf(j), issued: 0 });
+      const card = await deps.nfc.waitForCard(ctl.signal, cutoff !== undefined ? { detectedAfter: cutoff } : undefined);
+      return { card };
+    } catch (err) {
+      if (outer.aborted) return { code: 'CANCELLED' };
+      if (timedOut) return { code: noTagCode(deps.nfc.getStatus()) };
+      return { code: err instanceof OpError ? err.code : 'INTERNAL' };
+    } finally {
+      clearTimeout(timer);
+      outer.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /** The steps of one issueOnce call (the scope is set; the caller retires / reports). */
+  async function onceSteps(j: IssueJob, opts: IssueOnceOptions): Promise<Partial<IssueOnceResult>> {
+    const lang = L();
+    if (j.rows && j.rowIndex >= j.rows.length) {
+      return { outcome: 'skipped', reason: 'rows-exhausted', message: issueText('rowsExhausted', lang) };
+    }
+    // The data first: a bad row never uses (or touches) a tag (same as run()).
+    const pre = preflight(j);
+    if (pre) {
+      const r = await fail(j, null, pre.message, { values: rowValues(j) });
+      if (j.rows && !pre.templateLevel) {
+        j.rowIndex += 1; // logged; the next call takes the next row
+        return { outcome: 'error', reason: 'row-invalid', code: 'INVALID_INPUT', entry: r.entry, message: pre.message };
+      }
+      return { outcome: 'error', reason: null, code: 'INVALID_INPUT', entry: r.entry, message: pre.message };
+    }
+
+    const got = await acquireTag(j, opts);
+    if ('code' in got) return { outcome: 'error', code: got.code };
+    const card = got.card;
+    const tag = { uid: card.uid, kind: card.kind };
+    emit({ type: 'reading', uid: card.uid, next: previewOf(j) });
+
+    // Another tag than the caller meant: nothing written, nothing logged (design-cli §5.3).
+    if (opts.expectUid && !sameUid(opts.expectUid, card.uid)) {
+      return { outcome: 'skipped', reason: 'expect-uid', code: 'UID_MISMATCH', tag, message: issueText('expectUid', lang, { uid: formatUidText(card.uid) }) };
+    }
+
+    let res: TagResult;
+    try {
+      res = await issueOne(j, card, opts.signal);
+    } catch (err) {
+      // issueOne throws CANCELLED only before writing.
+      if (opts.signal.aborted) return { outcome: 'error', code: 'CANCELLED', tag };
+      const code: ErrorCode = err instanceof OpError ? err.code : 'INTERNAL';
+      res = { ...(await fail(j, card, joinText(codeText(code, lang), issueText('notWritten', lang)))), code };
+    }
+    emit({ type: 'remove-card', uid: card.uid, outcome: res.outcome, entry: res.entry, message: res.message });
+    return {
+      outcome: res.outcome === 'ok' ? 'issued' : res.outcome,
+      reason: res.reason ?? null,
+      code: res.code ?? null,
+      write: res.write ?? null,
+      rejectedBeforeWrite: res.rejected === true,
+      unknownWriteError: res.unknown === true,
+      entry: res.entry,
+      tag,
+      message: res.message,
+    };
+  }
+
+  async function issueOnceImpl(nextJob: IssueJob, opts: IssueOnceOptions): Promise<IssueOnceResult> {
+    if (running || once) throw new OpError('BUSY');
+    // The command's numbers / rows are its own: the screen's memory is not used (2026-11-22 review).
+    const { j } = prepareJob(nextJob, 'once');
+    const scope: OnceScope = { emit: opts.onEvent, onBeforeWrite: opts.onBeforeWrite, voided: [] };
+    once = scope;
+    reserved = null;
+    try {
+      emit({ type: 'started', job: j });
+      let r: Partial<IssueOnceResult>;
+      try {
+        r = await onceSteps(j, opts);
+      } catch (err) {
+        r = opts.signal.aborted
+          ? { outcome: 'error', code: 'CANCELLED' }
+          : { outcome: 'error', code: err instanceof OpError ? err.code : 'INTERNAL', message: codeText(err instanceof OpError ? err.code : 'INTERNAL', L()) };
+      }
+      // 1 call = 1 tag: a half-written tag's number is retired now (never handed out again).
+      if (reserved) {
+        const note = await retireReservation(j);
+        if (note) r.message = r.message ? `${r.message} ${note}` : note;
+      }
+      const issuedNow = r.outcome === 'issued';
+      // No progress.set: the screen's next start finds this call's number in the log
+      // (lastLoggedSeq), and the command's rows never become the screen's rows.
+      const reason: IssueStopReason = issuedNow ? 'limit' : r.reason === 'rows-exhausted' ? 'rows-exhausted' : r.outcome === 'error' ? 'error' : 'user';
+      emit({ type: 'stopped', reason, issued: issuedNow ? 1 : 0, job: j });
+      return {
+        outcome: r.outcome ?? 'error',
+        reason: r.reason ?? null,
+        code: issuedNow ? null : (r.code ?? null),
+        write: r.write ?? null,
+        rejectedBeforeWrite: r.rejectedBeforeWrite ?? false,
+        unknownWriteError: r.unknownWriteError ?? false,
+        entry: r.entry ?? null,
+        voided: [...scope.voided],
+        tag: r.tag ?? null,
+        job: structuredClone(j),
+        message: r.message ?? null,
+      };
+    } finally {
+      reserved = null;
+      once = null;
+    }
+  }
+
+  /**
+   * Normalise a job and continue the numbers / rows of its id.
+   *  - 'run' (start): same job id again = "resume": never go back to numbers already
+   *    used (in this session, or found in the log after a restart: R-ISSUE-4), nor
+   *    to rows already used of the SAME CSV (another CSV starts where the caller
+   *    says). `base` = what this job id already issued (earlier runs / sessions).
+   *  - 'once' (issueOnce, the command): only the log's numbers. The screen's
+   *    in-memory progress is not read: the command decides its row and number
+   *    (cli-issue-progress.json / request.row), and the next number is never behind
+   *    the log. `base` = 0 (not used).
+   */
+  function prepareJob(nextJob: IssueJob, mode: 'run' | 'once'): { j: IssueJob; base: number } {
+    if (!nextJob || !nextJob.template || !nextJob.kind || !nextJob.sequence) throw new OpError('INVALID_INPUT', 'job');
+    // NTAG203 (2026-11-22) has no password: a run asked to protect its tags with one is
+    // refused before any tag, never issued unprotected without a word (step 8 is NTAG21x only).
+    if (nextJob.options?.ntagProtect && isNtag203(nextJob.kind)) throw new OpError('INVALID_INPUT', 'ntagProtect: NTAG203 has no password');
+    const j = structuredClone(nextJob);
+    j.options = { ...j.options, mifareKeyIds: j.options?.mifareKeyIds ?? [] };
+    j.rowIndex = Math.max(0, Math.floor(j.rowIndex || 0));
+    const prev = mode === 'run' ? progress.get(j.id) : undefined;
+    const step = j.sequence.step;
+    if (prev) {
+      if ((step > 0 && j.sequence.next < prev.next) || (step < 0 && j.sequence.next > prev.next) || step === 0) {
+        j.sequence.next = prev.next;
+      }
+      const sameRows = prev.rowsKey === undefined || prev.rowsKey === rowsKeyOf(j.rows);
+      if (sameRows && j.rowIndex < prev.rowIndex) j.rowIndex = prev.rowIndex;
+    }
+    const used = lastLoggedSeq(j);
+    if (used !== null && ((step > 0 && j.sequence.next <= used) || (step < 0 && j.sequence.next >= used))) {
+      j.sequence.next = used + step;
+    }
+    return { j, base: mode === 'run' ? Math.max(prev?.issued ?? 0, safeIssuedCount(j.id)) : 0 };
+  }
+
+  /** Is `seq` of this job settled in the log (issued, or retired as 欠番)? */
+  function seqSettledInLog(j: IssueJob, seq: number): boolean {
+    try {
+      return deps.log
+        .list({ jobId: j.id, limit: Number.MAX_SAFE_INTEGER })
+        .some((e) => e.jobId === j.id && e.seq === seq && (e.result === 'ok' || e.result === 'skipped'));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The command's reservations for this job id (deps.cliReservation), before the
+   * screen's run: its next number counts (max with the log), and a number it was
+   * writing when it ended (pending) that the log has not settled stops the run -
+   * the screen would otherwise hand that number to another tag. Returns the reason
+   * to show (null = go). With step 0 / no sequence in the data, numbers do not tell
+   * tags apart: a pending does not stop the run.
+   */
+  async function cliGate(j: IssueJob): Promise<string | null> {
+    if (!deps.cliReservation) return null;
+    const lang = L();
+    let r: { next: number | null; pendingSeq: number | null };
+    try {
+      r = await deps.cliReservation(j.id);
+    } catch {
+      return issueText('screenCliProgressUnreadable', lang);
+    }
+    const step = j.sequence.step;
+    const pendingSeq = r && typeof r.pendingSeq === 'number' && Number.isSafeInteger(r.pendingSeq) ? r.pendingSeq : null;
+    const next = r && typeof r.next === 'number' && Number.isSafeInteger(r.next) ? r.next : null;
+    if (step !== 0 && next !== null && (step > 0 ? next > j.sequence.next : next < j.sequence.next)) j.sequence.next = next;
+    if (step !== 0 && pendingSeq !== null && usesSequence(j) && !seqSettledInLog(j, pendingSeq)) {
+      return issueText('screenCliPending', lang, { seq: pendingSeq });
+    }
+    return null;
+  }
+
+  /** start() with deps.cliReservation: the gate, then the run (or the reason it did not start). */
+  async function gatedRun(j: IssueJob, signal: AbortSignal): Promise<void> {
+    let blocked: string | null;
+    try {
+      blocked = await cliGate(j);
+    } catch {
+      blocked = issueText('screenCliProgressUnreadable', L());
+    }
+    if (blocked === null) return run(j, signal);
+    // Nothing was read or written; the last run saved for "resume" stays as it was.
+    emit({ type: 'started', job: structuredClone(j) });
+    emit({ type: 'error', entry: null, message: blocked, partial: false });
+    running = false;
+    try {
+      deps.nfc.setBusy(null);
+    } catch {
+      // ignore
+    }
+    emit({ type: 'stopped', reason: 'error', issued: 0, job: structuredClone(j) });
+  }
+
   return {
     start(nextJob) {
-      if (running) throw new OpError('BUSY');
-      if (!nextJob || !nextJob.template || !nextJob.kind || !nextJob.sequence) throw new OpError('INVALID_INPUT', 'job');
-      const j = structuredClone(nextJob);
-      j.options = { ...j.options, mifareKeyIds: j.options?.mifareKeyIds ?? [] };
-      j.rowIndex = Math.max(0, Math.floor(j.rowIndex || 0));
-      // Same job id again = "resume": never go back to numbers / rows already used
-      // (in this session, or found in the log after a restart: R-ISSUE-4).
-      const prev = progress.get(j.id);
-      const step = j.sequence.step;
-      if (prev) {
-        if ((step > 0 && j.sequence.next < prev.next) || (step < 0 && j.sequence.next > prev.next) || step === 0) {
-          j.sequence.next = prev.next;
-        }
-        if (j.rowIndex < prev.rowIndex) j.rowIndex = prev.rowIndex;
-      }
-      const used = lastLoggedSeq(j);
-      if (used !== null && ((step > 0 && j.sequence.next <= used) || (step < 0 && j.sequence.next >= used))) {
-        j.sequence.next = used + step;
-      }
-      // What this job id already issued (earlier runs / sessions). `issued` and the
-      // limit count THIS run (R-ISSUE-3): the UI passes the remaining / next batch.
-      base = Math.max(prev?.issued ?? 0, safeIssuedCount(j.id));
+      if (running || once) throw new OpError('BUSY');
+      const prepared = prepareJob(nextJob, 'run');
+      const j = prepared.j;
+      // `issued` and the limit count THIS run (R-ISSUE-3): the UI passes the remaining / next batch.
+      base = prepared.base;
       issued = 0;
       job = j;
       reserved = null;
@@ -861,7 +1227,8 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
       const controller = new AbortController();
       abort = controller;
       deps.nfc.setBusy('issue');
-      runPromise = run(j, controller.signal).catch(() => {
+      // With the command's progress at hand, it is consulted first (cliGate).
+      runPromise = (deps.cliReservation ? gatedRun(j, controller.signal) : run(j, controller.signal)).catch(() => {
         // run() handles its own errors; never leave an unhandled rejection
       });
     },
@@ -870,10 +1237,10 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     },
     async stopAndWait(timeoutMs = 5000) {
       if (running) abort?.abort();
-      const p = runPromise;
-      if (!p) return;
+      const pending = [runPromise, oncePromise].filter((x): x is Promise<unknown> => x !== null);
+      if (pending.length === 0) return;
       let timer: ReturnType<typeof setTimeout> | null = null;
-      await Promise.race([p, new Promise<void>((r) => (timer = setTimeout(r, timeoutMs)))]);
+      await Promise.race([Promise.all(pending), new Promise<void>((r) => (timer = setTimeout(r, timeoutMs)))]);
       if (timer) clearTimeout(timer);
     },
     getState() {
@@ -881,6 +1248,18 @@ export function createIssueEngine(deps: IssueEngineDeps): IssueEngine {
     },
     preview(j) {
       return previewOf(j);
+    },
+    issueOnce(nextJob, opts) {
+      const p = issueOnceImpl(nextJob, opts);
+      const tracked = p.then(
+        () => undefined,
+        () => undefined,
+      );
+      oncePromise = tracked;
+      void tracked.then(() => {
+        if (oncePromise === tracked) oncePromise = null;
+      });
+      return p;
     },
   };
 
@@ -901,6 +1280,26 @@ class TemplateError extends Error {
   }
 }
 
+/**
+ * A fingerprint of a job's CSV rows (FNV-1a over their JSON): start() continues the
+ * rows of a job id only while it is the same CSV. Not a secret (never stored to disk).
+ */
+export function rowsKeyOf(rows: Record<string, string>[] | null): string {
+  if (!rows) return '-';
+  const s = JSON.stringify(rows);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${rows.length}:${s.length}:${h.toString(16)}`;
+}
+
+/** Sentences joined with one space; empty parts dropped. */
+function joinText(...parts: (string | null | undefined)[]): string {
+  return parts.filter((p): p is string => !!p && p.trim() !== '').join(' ');
+}
+
 function eq(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -914,7 +1313,7 @@ function sameUid(a: string, b: string): boolean {
 
 /** A UID of the right length for factoryImage (the real UID when it fits). */
 function placeholderUidFor(kind: TagKind, uid: string): string {
-  const want = isNtag(kind) ? 14 : isMifare(kind) ? 8 : 16;
+  const want = isType2(kind) ? 14 : isMifare(kind) ? 8 : 16;
   const h = uid.replace(/[^0-9a-fA-F]/g, '');
   return h.length === want ? h : '0'.repeat(want);
 }

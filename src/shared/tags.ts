@@ -1,5 +1,5 @@
-// Tag memory-map metadata + small pure helpers for NFC Forum Type 2 (NTAG21x)
-// and MIFARE Classic. CONTRACT FILE - frozen (integrator-owned).
+// Tag memory-map metadata + small pure helpers for NFC Forum Type 2 (NTAG21x,
+// NTAG203) and MIFARE Classic. CONTRACT FILE - frozen (integrator-owned).
 //
 // IMPORTANT design invariant (also stated in the UI/help):
 //   The tag UID / serial number is set at manufacture and is READ-ONLY. This tool
@@ -7,8 +7,15 @@
 //   operator owns/manages. It never claims to change a UID. MIFARE Classic
 //   sectors are opened only with keys the operator holds; no key recovery.
 
-export type TagKind = 'NTAG213' | 'NTAG215' | 'NTAG216' | 'MIFARE_CLASSIC_1K' | 'MIFARE_CLASSIC_4K' | 'FELICA_LITE_S';
-export type TagFamily = 'NTAG' | 'MIFARE_CLASSIC' | 'FELICA_LITE';
+export type TagKind = 'NTAG213' | 'NTAG215' | 'NTAG216' | 'NTAG203' | 'MIFARE_CLASSIC_1K' | 'MIFARE_CLASSIC_4K' | 'FELICA_LITE_S';
+/**
+ * 'NTAG' is NTAG21x only (CFG0/CFG1/PWD/PACK, GET_VERSION, signature, NFC
+ * counter). NTAG203 is the older Type 2 tag without any of those, so it has its
+ * own family; isType2() covers both.
+ */
+export type TagFamily = 'NTAG' | 'NTAG203' | 'MIFARE_CLASSIC' | 'FELICA_LITE';
+/** NFC Forum Type 2 kinds: NTAG21x and NTAG203 (4-byte pages, CC on page 3, user data from page 4). */
+export type Type2Kind = 'NTAG213' | 'NTAG215' | 'NTAG216' | 'NTAG203';
 
 export interface PageRegion {
   /** First page (NTAG) / block (MIFARE/FeliCa) UNIT index, inclusive. */
@@ -16,7 +23,7 @@ export interface PageRegion {
   /** Last index, inclusive. */
   end: number;
   /** Region id, used by the UI for colour + i18n. */
-  id: 'uid' | 'cc' | 'user' | 'dynlock' | 'config' | 'password' | 'manufacturer' | 'data' | 'reg' | 'mc' | 'system';
+  id: 'uid' | 'cc' | 'user' | 'dynlock' | 'counter' | 'config' | 'password' | 'manufacturer' | 'data' | 'reg' | 'mc' | 'system';
   label: string;
   /** Operators normally should not overwrite this region by hand. */
   protected: boolean;
@@ -102,6 +109,48 @@ function ntag(kind: 'NTAG213' | 'NTAG215' | 'NTAG216', pages: number, userBytes:
   };
 }
 
+// --- NTAG203 (older NFC Forum Type 2) ------------------------------------------
+// NXP NTAG203 data sheet: 42 pages (0x00-0x29) of 4 bytes. Pages 0-1: UID + BCC0
+// / BCC1, page 2: BCC1, internal, static lock 0-1 (same as NTAG21x), page 3: CC
+// (OTP), pages 4-39: user memory (144 B), page 40 (0x28): dynamic lock (bytes 0-1;
+// bytes 2-3 unused), page 41 (0x29): 16-bit one-way counter (bytes 0-1; the first
+// WRITE sets the start value, later writes can only increment it). No CFG0/CFG1,
+// PWD/PACK, GET_VERSION, READ_SIG or READ_CNT.
+// Real tag (2026-11-22, Sony PaSoRi 4.0): CC E1 10 12 00 - the SAME as NTAG213,
+// as is the ATR - so the CC alone cannot tell them apart (see identifyWith).
+export const NTAG203_PAGE_COUNT = 42;
+export const NTAG203_DYN_LOCK_PAGE = 40;
+export const NTAG203_COUNTER_PAGE = 41;
+
+function ntag203(): TagSpec {
+  return {
+    kind: 'NTAG203',
+    family: 'NTAG203',
+    displayName: 'NTAG203',
+    unit: 'page',
+    unitSize: 4,
+    unitCount: NTAG203_PAGE_COUNT,
+    userBytes: 144,
+    userStartUnit: 4,
+    uidBytes: 7,
+    summary: '144 バイトのユーザー領域。NTAG21x の前の世代で、パスワード・署名の機能はありません。',
+    regions: [
+      { start: 0, end: 2, id: 'uid', label: 'UID / 製造番号・静的ロック', protected: true, note: 'UID は製造時に固定され、書き換えできません。' },
+      { start: 3, end: 3, id: 'cc', label: 'Capability Container (CC)', protected: true, note: '一度だけ書けるビット（OTP）。通常は変更しません。' },
+      { start: 4, end: NTAG203_DYN_LOCK_PAGE - 1, id: 'user', label: 'ユーザーデータ / NDEF', protected: false },
+      { start: NTAG203_DYN_LOCK_PAGE, end: NTAG203_DYN_LOCK_PAGE, id: 'dynlock', label: 'ダイナミックロック', protected: true, note: 'ロックビットは一度立てると戻せません。' },
+      {
+        start: NTAG203_COUNTER_PAGE,
+        end: NTAG203_COUNTER_PAGE,
+        id: 'counter',
+        label: 'カウンタ（16 ビット）',
+        protected: true,
+        note: '片方向のカウンタ。最初の書き込みが初期値になり、その後は増やすことしかできません（戻せません）。',
+      },
+    ],
+  };
+}
+
 // --- MIFARE Classic ----------------------------------------------------------
 // Block = 16 bytes. 1K: 16 sectors x 4 blocks. 4K: sectors 0-31 x 4 blocks,
 // sectors 32-39 x 16 blocks. The last block of each sector (trailer) holds
@@ -176,6 +225,7 @@ export const TAG_SPECS: Record<TagKind, TagSpec> = {
   NTAG213: ntag('NTAG213', 45, 144),
   NTAG215: ntag('NTAG215', 135, 504),
   NTAG216: ntag('NTAG216', 231, 888),
+  NTAG203: ntag203(),
   MIFARE_CLASSIC_1K: mifare('MIFARE_CLASSIC_1K', 64),
   MIFARE_CLASSIC_4K: mifare('MIFARE_CLASSIC_4K', 256),
   FELICA_LITE_S: felicaLiteS(),
@@ -199,6 +249,19 @@ export function isFelica(kind: TagKind): kind is 'FELICA_LITE_S' {
   return TAG_SPECS[kind].family === 'FELICA_LITE';
 }
 
+export function isNtag203(kind: TagKind): kind is 'NTAG203' {
+  return TAG_SPECS[kind].family === 'NTAG203';
+}
+
+/**
+ * NFC Forum Type 2 (NTAG21x and NTAG203): page-wise read/write, CC on page 3,
+ * NDEF TLV area from page 4, static + dynamic lock bits. Use isNtag() instead
+ * for anything NTAG21x-only (password, CFG, GET_VERSION, signature, NFC counter).
+ */
+export function isType2(kind: TagKind): kind is Type2Kind {
+  return isNtag(kind) || isNtag203(kind);
+}
+
 /** Real FeliCa block number for a grid unit index (identity for non-FeliCa). */
 export function felicaBlockOfUnit(kind: TagKind, unit: number): number {
   const map = specFor(kind).blockMap;
@@ -211,10 +274,65 @@ export function imageSize(kind: TagKind): number {
   return s.unitCount * s.unitSize;
 }
 
-/** NTAG config page indices for a kind (throws for MIFARE). */
+/** NTAG21x config page indices for a kind (throws for MIFARE, FeliCa and NTAG203 - use type2Layout). */
 export function ntagPages(kind: TagKind): NtagConfigPages {
   if (!isNtag(kind)) throw new Error(`${kind} is not an NTAG`);
   return ntagConfigPagesFor(specFor(kind).userBytes);
+}
+
+/** NTAG21x configuration / password pages. NTAG203 has none (Type2Layout.config = null). */
+export interface Type2ConfigPages {
+  cfg0: number;
+  cfg1: number;
+  pwd: number;
+  pack: number;
+}
+
+/** Page map of an NFC Forum Type 2 tag (NTAG21x or NTAG203). */
+export interface Type2Layout {
+  /** Number of addressable pages (= TagSpec.unitCount). */
+  pageCount: number;
+  /** First / last user-memory page, inclusive. */
+  userFirst: number;
+  userLast: number;
+  /** Page 2: BCC1, internal, static lock bytes 0-1. */
+  staticLockPage: number;
+  /** Page 3: Capability Container (OTP). */
+  ccPage: number;
+  /** Dynamic lock page (directly after user memory). */
+  dynLockPage: number;
+  /** NTAG203 page 41: 16-bit one-way counter. null for NTAG21x (its NFC counter is not a page; READ_CNT). */
+  counterPage: number | null;
+  /** NTAG21x CFG0/CFG1/PWD/PACK. null for NTAG203 (no configuration or password pages). */
+  config: Type2ConfigPages | null;
+}
+
+/** Type 2 page map for a kind (throws for MIFARE and FeliCa). NTAG21x: the same pages as ntagPages. */
+export function type2Layout(kind: TagKind): Type2Layout {
+  if (isNtag203(kind)) {
+    return {
+      pageCount: NTAG203_PAGE_COUNT,
+      userFirst: 4,
+      userLast: NTAG203_DYN_LOCK_PAGE - 1,
+      staticLockPage: 2,
+      ccPage: 3,
+      dynLockPage: NTAG203_DYN_LOCK_PAGE,
+      counterPage: NTAG203_COUNTER_PAGE,
+      config: null,
+    };
+  }
+  if (!isNtag(kind)) throw new Error(`${kind} is not an NFC Forum Type 2 tag`);
+  const p = ntagPages(kind);
+  return {
+    pageCount: specFor(kind).unitCount,
+    userFirst: 4,
+    userLast: p.userLast,
+    staticLockPage: 2,
+    ccPage: 3,
+    dynLockPage: p.dynLock,
+    counterPage: null,
+    config: { cfg0: p.cfg0, cfg1: p.cfg1, pwd: p.pwd, pack: p.pack },
+  };
 }
 
 // --- MIFARE sector math --------------------------------------------------------
@@ -390,9 +508,15 @@ export function ntagBcc(uid: Uint8Array): [number, number] {
   return [0x88 ^ uid[0] ^ uid[1] ^ uid[2], uid[3] ^ uid[4] ^ uid[5] ^ uid[6]];
 }
 
-/** The first bytes of the user memory (page 4 on) of an NTAG21x as delivered; the rest is 00. */
+/**
+ * The first bytes of the user memory (page 4 on) of a Type 2 tag as delivered; the rest is 00.
+ * NTAG213 / NTAG203: Lock Control TLV + empty NDEF, read from real tags (NTAG213 2026-11-13/14,
+ * NTAG203 2026-11-22, Sony PaSoRi). NTAG203's TLV declares 16 lock bits of 16 bytes each (10 44).
+ */
 export function ntagFactoryUserStart(kind: TagKind): number[] {
-  return kind === 'NTAG213' ? [0x01, 0x03, 0xa0, 0x0c, 0x34, 0x03, 0x00, 0xfe] : [0x03, 0x00, 0xfe];
+  if (kind === 'NTAG213') return [0x01, 0x03, 0xa0, 0x0c, 0x34, 0x03, 0x00, 0xfe];
+  if (kind === 'NTAG203') return [0x01, 0x03, 0xa0, 0x10, 0x44, 0x03, 0x00, 0xfe];
+  return [0x03, 0x00, 0xfe];
 }
 
 /**
@@ -403,6 +527,12 @@ export function ntagFactoryUserStart(kind: TagKind): number[] {
  *   NTAG215 / NTAG216 = empty NDEF 03 00 FE (data sheet; not checked on a real tag),
  *   dynamic lock 00, CFG0 04 00 00 FF,
  *   CFG1 00 05 00 00, PWD FF FF FF FF (reads as 00), PACK 00 00.
+ * NTAG203: UID+BCC, internal 0x48, static lock 00 00, CC E1 10 12 00, user memory
+ *   01 03 A0 10 44 03 00 FE (Lock Control TLV + empty NDEF), dynamic lock 00 and
+ *   counter 00 (pages 40-41). CC, pages 4-5 and 40-41 were read from a real
+ *   NTAG203 on a Sony PaSoRi 4.0, 2026-11-22; its pages 0-2 were not recorded,
+ *   so the internal byte 0x48 and the static lock 00 00 are the NTAG21x /
+ *   Ultralight values (not checked on that tag).
  * MIFARE Classic: block 0 = UID + BCC + SAK + ATQA + manufacturer bytes,
  *   data blocks 00, trailers FFFFFFFFFFFF FF0780 69 FFFFFFFFFFFF.
  */
@@ -420,6 +550,15 @@ export function factoryImage(kind: TagKind, uid: Uint8Array): Uint8Array {
     data[mcOff + 2] = 0xff;
     data[mcOff + 3] = 0x01;
     data[mcOff + 4] = 0x07;
+    return data;
+  }
+  if (isNtag203(kind)) {
+    if (uid.length !== 7) throw new Error('NTAG UID must be 7 bytes');
+    const [bcc0, bcc1] = ntagBcc(uid);
+    data.set([uid[0], uid[1], uid[2], bcc0, uid[3], uid[4], uid[5], uid[6], bcc1, 0x48, 0x00, 0x00], 0);
+    data.set([0xe1, 0x10, 0x12, 0x00], 12);
+    data.set(ntagFactoryUserStart(kind), 16);
+    // Dynamic lock (page 40) and counter (page 41) stay 00.
     return data;
   }
   if (isNtag(kind)) {
@@ -451,23 +590,29 @@ export function factoryImage(kind: TagKind, uid: Uint8Array): Uint8Array {
 }
 
 /**
- * Units that can never be written by this app: NTAG pages 0-1 (UID) and
- * MIFARE block 0 (manufacturer block). Page 2 is writable only for its lock
+ * Units that can never be written by this app: NTAG21x / NTAG203 pages 0-1 (UID)
+ * and MIFARE block 0 (manufacturer block). Page 2 is writable only for its lock
  * bytes, which counts as protected (see isProtectedUnit).
  */
 export function isForbiddenUnit(kind: TagKind, unit: number): boolean {
   if (isFelica(kind)) return false; // no UID/manufacturer block in the editable grid
-  if (isNtag(kind)) return unit <= 1;
+  if (isNtag(kind) || isNtag203(kind)) return unit <= 1;
   return unit === 0;
 }
 
 /**
  * Protected (writable only with explicit confirmation): NTAG page 2 (static
- * lock), CC, dynamic lock, CFG, PWD/PACK; MIFARE sector trailers.
+ * lock), CC, dynamic lock, CFG, PWD/PACK; NTAG203 page 2 (static lock), CC,
+ * dynamic lock (40) and counter (41) - every one of them irreversible; MIFARE
+ * sector trailers.
  */
 export function isProtectedUnit(kind: TagKind, unit: number): boolean {
   if (isForbiddenUnit(kind, unit)) return true;
   if (isFelica(kind)) return unit === 15; // MC (0x88) only
+  if (isNtag203(kind)) {
+    const l = type2Layout(kind);
+    return unit < l.userFirst || unit > l.userLast;
+  }
   if (isNtag(kind)) {
     const p = ntagPages(kind);
     return unit <= 3 || unit > p.userLast;

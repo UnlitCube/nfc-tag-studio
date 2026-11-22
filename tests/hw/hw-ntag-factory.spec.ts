@@ -63,7 +63,8 @@ async function writeUser(hw: HwApp, writes: { unit: number; bytes: number[] }[])
 test('HW 実機の NTAG: 完全初期化（データ・パスワードを工場出荷時に。設定は工場出荷時の値のときだけ）→ 元に戻す', async ({ hw }) => {
   test.setTimeout(240_000);
   const { page } = hw;
-  expect(isNtag(hw.kind), `NTAG だけが対象（置かれているのは ${hw.kind}）`).toBe(true);
+  // NTAG21x only: an NTAG203 has no CFG / PWD / PACK and its lock pages, CC and counter are never written here.
+  test.skip(!isNtag(hw.kind), `NTAG213/215/216 だけが対象（置かれているのは ${hw.kind}）`);
   const p = ntagPages(hw.kind);
   const userFirst = specFor(hw.kind).userStartUnit;
   const fac = factoryImage(hw.kind, hexToBytes(hw.uid));

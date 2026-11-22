@@ -14,7 +14,7 @@ import {
   uintToBytesBE,
   utf8ToBytes,
 } from '../hex';
-import { isMifare, isNtag, mifareIsTrailer, ntagConfigPagesFor, specFor, isForbiddenUnit, isProtectedUnit } from '../tags';
+import { isMifare, isType2, mifareIsTrailer, type2Layout, specFor, isForbiddenUnit, isProtectedUnit } from '../tags';
 import type { TagKind } from '../tags';
 import type { TagImage, UnitWrite } from '../types';
 import type { NdefRecordDraft } from '../ndef/types';
@@ -443,8 +443,9 @@ export function* rawDataUnits(kind: TagKind, startUnit: number): Generator<numbe
   }
 }
 
+/** Last user page of a Type 2 tag (NTAG21x or NTAG203). */
 function ntagUserLast(kind: TagKind): number {
-  return ntagConfigPagesFor(specFor(kind).userBytes).userLast;
+  return type2Layout(kind).userLast;
 }
 
 /** Extract the schema area from a tag image (raw bytes or the first matching NDEF record). */
@@ -466,7 +467,7 @@ export function schemaAreaFromImage(schema: DataSchema, img: TagImage): Uint8Arr
   }
 
   let message: Uint8Array | null;
-  if (isNtag(kind)) {
+  if (isType2(kind)) {
     const userArea = img.data.subarray(spec.userStartUnit * spec.unitSize, (ntagUserLast(kind) + 1) * spec.unitSize);
     message = scanType2Tlvs(userArea).ndef;
   } else {
@@ -519,7 +520,7 @@ export function buildSchemaWrites(schema: DataSchema, kind: TagKind, data: Uint8
       : { kind: 'external', domainType: schema.area.type, payloadText: '', payloadHex: bytesToHex(area) };
   const message = encodeDrafts([draft]);
 
-  if (isNtag(kind)) {
+  if (isType2(kind)) {
     const userArea = buildType2UserArea(kind, message);
     const writes: UnitWrite[] = [];
     const pages = spec.userBytes / spec.unitSize;

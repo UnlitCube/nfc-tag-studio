@@ -6,7 +6,7 @@
 
 [日本語](README.md) · [Website](https://unlitcube.github.io/nfc-tag-studio/en/) · [Download](https://github.com/UnlitCube/nfc-tag-studio/releases)
 
-A Windows desktop app to **read, edit, write, back up and batch-issue** the NFC tags your organization manages &mdash; NTAG213/215/216, MIFARE Classic 1K/4K and FeliCa Lite-S. Use it to number employee or member cards, or to write URLs and Wi-Fi settings. Free and MIT licensed. The app has an English UI; the user guide (Wiki) is in Japanese.
+A Windows desktop app to **read, edit, write, back up and batch-issue** the NFC tags your organization manages &mdash; NTAG213/215/216, NTAG203, MIFARE Classic 1K/4K and FeliCa Lite-S. Use it to number employee or member cards, or to write URLs and Wi-Fi settings. Free and MIT licensed. The app has an English UI; the user guide (Wiki) is in Japanese.
 
 ![The Read screen: the tag on the reader and the open document](docs/images/en/home.png)
 
@@ -26,6 +26,7 @@ A Windows desktop app to **read, edit, write, back up and batch-issue** the NFC 
 | Data schema | Lay out where and how an ID is written and save it as `.nfcschema` |
 | MIFARE keys | Register the keys you operate (masked on screen, encrypted with Windows DPAPI). Public default keys are included |
 | Virtual reader | Try everything from reading to batch issue without a reader |
+| Command line | Other apps can read, write NDEF, write pages/blocks and issue from a template with arguments; the result is JSON and an exit code (see "Use from other apps" below) |
 
 Japanese and English UI, light and dark themes, sounds, a first-run guide and in-app help (F1).
 
@@ -36,8 +37,11 @@ Japanese and English UI, light and dark themes, sounds, a first-run guide and in
 
 | Reader | NTAG213/215/216 | FeliCa Lite-S | MIFARE Classic | Checked with |
 |---|---|---|---|---|
-| Sony PaSoRi (RC-S380) | Read & write (no password auth, counters or signature) | Read & write | Not checked yet | Real hardware |
+| Sony PaSoRi 4.0 | Read & write, password auth, counters, signature (Windows) | Read & write | Not checked yet | Real hardware (NTAG213, FeliCa Lite-S) |
+| Sony PaSoRi 3.0 (RC-S380) | Read & write (no password auth, counters or signature) | Read & write | Not checked yet | Real hardware |
 | ACR122U and similar | Read & write, password auth, counters, signature | Read & write | Read & write with your keys | Virtual reader only |
+
+The NTAG203 (the generation before NTAG21x) works like the NTAG213/215/216 on every reader: read & write, NDEF, erase, factory reset, backup, batch issue and the commands. The tag itself has no password protection, signature or NFC counter (no password field or "Look closer" for it). Its capability container (CC) is the same as an NTAG213's, so the app tells them apart by how the tag answers. On real hardware, the tag's answers were checked with a Sony PaSoRi 4.0 (2026-11-22).
 
 ## Install
 
@@ -47,12 +51,26 @@ Japanese and English UI, light and dark themes, sounds, a first-run guide and in
 
 Settings, registered keys and the issue log are stored in `%APPDATA%\NFC Tag Studio`. To uninstall, delete the exe (or the extracted folder) and, if you no longer need them, that folder.
 
+## Use from other apps (command line)
+
+Start `NFC Tag Studio.exe` from the extracted zip with `--cli --` and a command. No window opens; the result is one JSON value on stdout and the exit code (0 = done, 20-23 = partly written, anything else = nothing written), so any language can call it as a child process. From cmd, use `nfcts.cmd` in the same folder.
+
+```text
+"NFC Tag Studio.exe" --cli -- read --wait 30
+nfcts write-ndef --url https://example.com/m/1001 --expect-uid 04A1B2C3D4E5F6
+```
+
+- When the app's window is open, the window runs the request (two apps never share the reader).
+- The UID is never written. Protected areas need advanced mode, `--allow-protected` and `--expect-uid`; changes that cannot be undone also need `--allow-irreversible`. A password cannot be given on the command line (it goes in the JSON on stdin).
+- Not from the portable exe. Every argument, the JSON shape, the exit codes and examples for Python, Node, C# and PowerShell are in [docs/CLI.md](docs/CLI.md) (Japanese).
+
 ## Known limitations
 
 - Windows (x64) only; there are no macOS or Linux builds.
-- Storage-type readers such as the Sony PaSoRi cannot do NTAG password authentication, NFC counters or signature reads.
+- Storage-only readers such as the Sony PaSoRi 3.0 cannot do NTAG password authentication, NFC counters or signature reads. A PaSoRi 4.0 can (Windows only: the reader's raw command channel is used only for reads/writes with a password and for "Read details").
 - ACR122U-type readers and MIFARE Classic have been checked with the virtual reader only.
 - FeliCa support is limited to FeliCa Lite-S (no transit cards, no MAC authentication).
+- On an NTAG203, writing page 40 (dynamic lock) or 41 (one-way counter) cannot be undone. The dynamic lock bit assignment follows the data sheet and has not been checked on a locked tag.
 - 0.x releases are betas. See [CHANGELOG.md](CHANGELOG.md) (Japanese).
 
 ## Development

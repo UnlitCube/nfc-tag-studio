@@ -36,6 +36,37 @@ export interface IpcDeps {
   files: FileService;
   issue: IssueEngine;
   isAdvancedMode: () => boolean;
+  /**
+   * A request of another application (`nfcts`, src/main/cli/gui-server.ts) is running in this
+   * window: the window's own writes, APDUs, the start of a batch issue and clearing the issue
+   * log are refused (BUSY) until it ends (2026-11-22 review: both wrote the same tag).
+   */
+  externalBusy?: () => boolean;
+  /** Counts the window's own writes in flight (gui-server refuses a request meanwhile: BUSY gui-ui-busy). */
+  uiWrites?: UiWriteTracker;
+}
+
+/** The window's own tag writes in flight (IPC writeTag / transmitApdu). */
+export interface UiWriteTracker {
+  readonly busy: boolean;
+  track<T>(op: () => Promise<T>): Promise<T>;
+}
+
+export function createUiWriteTracker(): UiWriteTracker {
+  let n = 0;
+  return {
+    get busy() {
+      return n > 0;
+    },
+    async track(op) {
+      n++;
+      try {
+        return await op();
+      } finally {
+        n--;
+      }
+    },
+  };
 }
 
 type Handlers = {
@@ -53,6 +84,11 @@ function keyIdsOrDefault(ids: string[] | undefined): string[] | undefined {
 
 export function registerIpc(deps: IpcDeps): () => void {
   const lang = () => deps.settings.get().language;
+  /** A command's request runs in this window (gui-server): no write of the window's own meanwhile. */
+  const refuseWhileExternal = () => {
+    if (deps.externalBusy?.()) throw new OpError('BUSY', 'a request of another application is running');
+  };
+  const tracked = <T>(op: () => Promise<T>): Promise<T> => (deps.uiWrites ? deps.uiWrites.track(op) : op());
 
   const handlers: Handlers = {
     // --- app ---
@@ -79,6 +115,7 @@ export function registerIpc(deps: IpcDeps): () => void {
     // Not a data read/write: allowed while issuing too (it can unstick a tag the
     // issue run is waiting for).
     reidentify: () => deps.nfc.reidentify(),
+    forgetRefusedPasswords: (uid: unknown) => deps.nfc.forgetRefusedPasswords(String(uid ?? '')),
     selectReader: (name: string | null) => deps.nfc.selectReader(name),
     setDriverMode: (mode: ReaderDriverMode) => deps.nfc.setDriverMode(mode),
     setManualKind: (kind: TagKind | null) => deps.nfc.setManualKind(kind),
@@ -96,14 +133,16 @@ export function registerIpc(deps: IpcDeps): () => void {
     },
     writeTag: (req: WriteRequest): Promise<WriteResult> => {
       if (deps.issue.getState().running) throw new OpError('BUSY');
+      refuseWhileExternal();
       // Protected regions (lock / CC / config / trailers) are advanced-mode only (I5).
       if (req.allowProtected && !deps.isAdvancedMode()) throw new OpError('ADVANCED_REQUIRED', 'allowProtected');
-      return deps.nfc.writeTag({ ...req, mifareKeyIds: keyIdsOrDefault(req.mifareKeyIds) });
+      return tracked(() => deps.nfc.writeTag({ ...req, mifareKeyIds: keyIdsOrDefault(req.mifareKeyIds) }));
     },
     transmitApdu: async (apduHex: string): Promise<string> => {
       if (!deps.isAdvancedMode()) throw new OpError('ADVANCED_REQUIRED', 'transmitApdu');
       if (deps.issue.getState().running) throw new OpError('BUSY');
-      const resp = await deps.nfc.transmitApdu(hexToBytes(apduHex));
+      refuseWhileExternal();
+      const resp = await tracked(() => deps.nfc.transmitApdu(hexToBytes(apduHex)));
       return bytesToHex(resp);
     },
 
@@ -117,6 +156,7 @@ export function registerIpc(deps: IpcDeps): () => void {
       // Password protection writes NTAG config / PWD pages (protected units): the
       // same advanced-mode gate as a single write with allowProtected (I5, R-UX-6).
       if (job?.options?.ntagProtect && !deps.isAdvancedMode()) throw new OpError('ADVANCED_REQUIRED', 'ntagProtect');
+      refuseWhileExternal();
       deps.issue.start(job);
     },
     stopIssue: () => {
@@ -126,6 +166,7 @@ export function registerIpc(deps: IpcDeps): () => void {
     listIssueLog: (query: { limit?: number; jobId?: string }) => deps.issueLog.list(query ?? {}),
     clearIssueLog: () => {
       if (deps.issue.getState().running) throw new OpError('BUSY');
+      refuseWhileExternal();
       return deps.issueLog.clear();
     },
 

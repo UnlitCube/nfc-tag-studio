@@ -131,6 +131,7 @@ export default defineMessages({
     'op.write.confirm.fromFile': 'ファイル「{name}」の内容を、このタグへ書き込みます。タグの {idName} は変わりません。',
     'op.write.confirm.fromNew': '新規の文書の内容を、このタグへ書き込みます。タグの {idName} は変わりません。',
     'op.write.confirm.reactivate': '保護の設定は、書き込んだあとタグをいったんリーダーから離して、置き直すと有効になります。',
+    'op.write.confirm.reactivateNext': '保護の設定は、このリーダーでは、次にタグを読み書きしたときから有効になります（置き直す必要はありません）。',
     'op.write.confirm.keepPlaced': '書き込みが終わるまで、タグをリーダーの上に置いたままにしてください。',
     'op.write.done': 'タグに書き込みました',
     'op.write.doneVerified': '{count}を書き込み、読み取り直して内容が一致することを確かめました（照合 OK）。',
@@ -149,6 +150,8 @@ export default defineMessages({
     'op.write.dropped':
       '{units} の変更は書き込まれていません。開いている文書が、書き込んだタグの内容に置き換わったため、この変更は残っていません。',
     'op.write.kept': '書き込めなかった変更は、未書き込みの変更として残してあります。',
+    'op.write.pwdUnknown':
+      'パスワードのページ（PWD）が書き込めたかを確かめられませんでした。タグのパスワードは、書き込む前のものか新しいもののどちらかです。試すときは試行の上限に注意してください（上限のあるタグでは、間違えるたびに残りの回数が減ります）。',
     'op.write.thrownNothing': 'タグには何も書き込まれていません。未書き込みの変更は、そのまま残してあります。',
     'op.write.thrownMaybe': '未書き込みの変更は、そのまま残してあります。タグを置いたまま読み取り直すと、いまの内容を確かめられます。',
     'op.write.rereadFailed': '書き込んだあとの確認の読み取りができませんでした。タグを置いたまま読み取り直すと、いまの内容を確かめられます。',
@@ -161,6 +164,7 @@ export default defineMessages({
     'op.write.docKeptOther': '開いている文書は書き込んだタグとは別の内容なので、書き込む前のまま残してあります。',
     'op.write.overwritten': '開いている文書の未書き込みの変更のうち {count}は、今回の書き込みで上書きされました。',
     'op.write.reactivate': '保護の設定を有効にするには、タグをいったんリーダーから離して、置き直してください。',
+    'op.write.reactivateNext': '保護の設定は、次にタグを読み書きしたときから有効になります（このリーダーでは置き直す必要はありません）。',
 
     // --- why a read / write button is disabled (useOpBlockText) ---
     'op.block.service': 'NFC リーダーを USB に接続してください',
@@ -187,7 +191,7 @@ export default defineMessages({
     'reader.hint.detecting': 'タグを確認しています。置いたままにしてください。',
     'reader.hint.detectingRetry': 'うまく読み取れません。タグをリーダーの中央に置き、動かさないでください。',
     'reader.hint.unsupported':
-      'このタグの種類には対応していません。対応しているのは NTAG213/215/216・MIFARE Classic 1K/4K・FeliCa Lite-S です。',
+      'このタグの種類には対応していません。対応しているのは NTAG213/215/216・NTAG203・MIFARE Classic 1K/4K・FeliCa Lite-S です。',
     'reader.hint.error': 'タグを読み取れません。リーダーの中央に置き直してください（金属の上や、2 枚重ねでは読めないことがあります）。',
     'reader.retry': 'もう一度確認',
     'reader.selectedMissing': '設定で選んだリーダー「{name}」が接続されていません。',
@@ -205,6 +209,17 @@ export default defineMessages({
 
     // --- toasts ---
     'toast.repeated': '（{n} 回）',
+
+    // --- a request of another application, run by this app (externalOp, design-cli-delta 変更 C.3) ---
+    'externalOp.start.title': '他のアプリがタグに書き込んでいます',
+    'externalOp.start.detail': '書き込みが終わるまで、タグをリーダーの上に置いたままにしてください。',
+    'externalOp.done.title': '他のアプリからタグに書き込みました',
+    'externalOp.done.detail': '書き込み先: {target}',
+    'externalOp.target': '{kind} · {idName} {uid}',
+    'externalOp.check.title': '他のアプリからの書き込みが途中で止まった可能性があります',
+    'externalOp.failed.title': '他のアプリからの書き込みは行われませんでした',
+    'externalOp.cancelled.title': '他のアプリが書き込みを取りやめました',
+    'externalOp.cancelled.detail': 'タグには何も書き込んでいません。',
 
     // --- batch-issue results kept by the store ---
     'issueResult.skip.duplicate': 'この UID のタグは発行済みです',
@@ -346,6 +361,7 @@ export default defineMessages({
     'op.write.confirm.fromFile': 'Writing the contents of the file "{name}" to this tag. The tag\'s {idName} does not change.',
     'op.write.confirm.fromNew': "Writing the new document to this tag. The tag's {idName} does not change.",
     'op.write.confirm.reactivate': 'Protection settings take effect after writing, once you take the tag off the reader and place it again.',
+    'op.write.confirm.reactivateNext': 'With this reader, protection settings take effect from the next read or write (no need to place the tag again).',
     'op.write.confirm.keepPlaced': 'Keep the tag on the reader until writing has finished.',
     'op.write.done': 'Written to the tag',
     'op.write.doneVerified': 'Wrote {count} and read them back to confirm they match (verified).',
@@ -364,6 +380,8 @@ export default defineMessages({
     'op.write.dropped':
       'The changes to {units} were not written. The open document is now the tag that was written, so these changes are no longer there.',
     'op.write.kept': 'The changes that were not written are kept as unsaved changes.',
+    'op.write.pwdUnknown':
+      "It could not be confirmed whether the password page (PWD) was written. The tag's password is either the one it had before or the new one. Mind the attempt limit when you try them (on a tag with a limit, every wrong try uses one up).",
     'op.write.thrownNothing': 'Nothing was written to the tag. Your unsaved changes are kept.',
     'op.write.thrownMaybe': 'Your unsaved changes are kept. Keep the tag on the reader and read it again to check its current contents.',
     'op.write.rereadFailed': 'The tag could not be read back after writing. Keep the tag on the reader and read it again to check its current contents.',
@@ -376,6 +394,7 @@ export default defineMessages({
     'op.write.docKeptOther': 'The open document is different from the tag that was written, so it was left as it was before writing.',
     'op.write.overwritten': '{count} of the unsaved changes in the open document were overwritten by this write.',
     'op.write.reactivate': 'To make the protection settings take effect, take the tag off the reader and place it again.',
+    'op.write.reactivateNext': 'The protection settings take effect from the next read or write (with this reader the tag does not need to be placed again).',
 
     // --- why a read / write button is disabled (useOpBlockText) ---
     'op.block.service': 'Connect an NFC reader by USB',
@@ -402,7 +421,7 @@ export default defineMessages({
     'reader.hint.detecting': 'Checking the tag. Keep it on the reader.',
     'reader.hint.detectingRetry': 'The tag is not answering well. Place it in the centre of the reader and hold it still.',
     'reader.hint.unsupported':
-      'This tag type is not supported. Supported types: NTAG213/215/216, MIFARE Classic 1K/4K and FeliCa Lite-S.',
+      'This tag type is not supported. Supported types: NTAG213/215/216, NTAG203, MIFARE Classic 1K/4K and FeliCa Lite-S.',
     'reader.hint.error': 'Cannot read the tag. Place it again in the centre of the reader (it may not read on metal or when two tags overlap).',
     'reader.retry': 'Check again',
     'reader.selectedMissing': 'The reader selected in Settings ("{name}") is not connected.',
@@ -421,6 +440,17 @@ export default defineMessages({
 
     // --- toasts ---
     'toast.repeated': '(×{n})',
+
+    // --- a request of another application, run by this app (externalOp, design-cli-delta 変更 C.3) ---
+    'externalOp.start.title': 'Another application is writing to the tag',
+    'externalOp.start.detail': 'Keep the tag on the reader until writing has finished.',
+    'externalOp.done.title': 'Another application wrote to the tag',
+    'externalOp.done.detail': 'Target: {target}',
+    'externalOp.target': '{kind} · {idName} {uid}',
+    'externalOp.check.title': "Another application's write may have stopped part way",
+    'externalOp.failed.title': "Another application's write was not done",
+    'externalOp.cancelled.title': 'Another application cancelled its write',
+    'externalOp.cancelled.detail': 'Nothing was written to the tag.',
 
     // --- batch-issue results kept by the store ---
     'issueResult.skip.duplicate': 'A tag with this UID was already issued',

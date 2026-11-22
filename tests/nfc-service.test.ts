@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createNfcService } from '../src/main/nfc/service';
-import type { NfcService, NfcServiceDeps, ResolvedKey } from '../src/main/nfc/contract';
+import { createSimulatorBackend, type SimulatorBackend } from '../src/main/nfc/simulator';
+import type { NfcService, NfcServiceDeps, RefusedPasswordRecord, ResolvedKey } from '../src/main/nfc/contract';
+import { createRefusedPasswordStore } from '../src/main/services/refused-passwords';
 import type { ReaderStatus, UnitWrite, WriteRequest } from '../src/shared/types';
 import { hexToBytes } from '../src/shared/hex';
 import { mifareTrailerBlock, ntagPages, specFor } from '../src/shared/tags';
@@ -166,6 +171,305 @@ describe('NTAG password setup with verify (2026-11-12 review R-WRITE-2)', () => 
       await svc.dispose();
     });
   }
+});
+
+describe('AUTHLIM: a password a tag refused is not sent to that tag again (2026-11-22 review D16-RAW-1 / INV-3 / F3)', () => {
+  // One click in the binary editor is several operations (read the target, write,
+  // read back); each sent the same PWD_AUTH, so a wrong password used up 2-3 tries of
+  // an AUTHLIM tag per click (AUTHLIM = 1 allows 2: locked out for good). The service
+  // now remembers, per tag on the reader, the passwords it refused - forgotten when
+  // the tag leaves - and the protected pages are then refused without sending one.
+  const WRONG = 'DEADBEEF';
+  const RIGHT = '12345678';
+  const AUTH0 = 16;
+
+  async function protectedTag(raw: 'pasori4' | 'acr122'): Promise<{ svc: NfcService; sim: SimulatorBackend; uid: string; logs: string[] }> {
+    const logs: string[] = [];
+    const sim = createSimulatorBackend();
+    if (raw === 'pasori4') sim.setRawSession(true);
+    // PaSoRi 4.0 look-alike: the virtual reader with the 'storage' transport (+ raw session).
+    const svc = createNfcService(makeDeps({ log: (m: string) => logs.push(m) }), { pcsc: false, simulator: sim, driverMode: raw === 'pasori4' ? 'storage' : 'auto' });
+    await svc.simulatorNewTag('NTAG213');
+    await statusWhere(svc, (x) => x.cardState === 'ready');
+    const img = await svc.readTag({});
+    const writes = buildNtagPasswordWrites('NTAG213', img.data, { password: RIGHT, pack: 'ABCD', auth0: AUTH0, protectRead: true, authLimit: 0 });
+    const armed = await svc.writeTag({ kind: 'NTAG213', expectedUid: img.uid, writes, allowProtected: true, verify: true });
+    expect(armed.failed).toEqual([]);
+    return { svc, sim, uid: img.uid, logs };
+  }
+
+  /** Passwords the service did not send because this tag refused them before. */
+  const skipped = (logs: string[]) => logs.filter((l) => /refused that password before/.test(l)).length;
+
+  it('PaSoRi 4.0: read target -> write -> read back with a wrong password sends ONE wrong PWD_AUTH; the right one still works', async () => {
+    const { svc, sim, uid, logs } = await protectedTag('pasori4');
+    const tries = () => sim.tag!.pwdAuthFailures;
+    const t0 = tries();
+
+    const target = await svc.readTag({ ntagPassword: WRONG });
+    expect(target.unitStatus[AUTH0]).toBe('denied');
+    expect(tries() - t0).toBe(1);
+    const res = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(6, '01020304'), u(AUTH0, '0A0B0C0D')], allowProtected: false, verify: true, ntagPassword: WRONG });
+    expect(res.written).toEqual([6]);
+    expect(res.failed).toEqual([{ unit: AUTH0, error: 'ACCESS_DENIED' }]);
+    const back = await svc.readTag({ ntagPassword: WRONG });
+    expect(back.unitStatus[AUTH0]).toBe('denied');
+    expect(tries() - t0, 'one click = one wrong try, not 3').toBe(1);
+    expect(skipped(logs)).toBe(2);
+
+    // the right password is not affected
+    const opened = await svc.readTag({ ntagPassword: RIGHT });
+    expect(opened.unitStatus.every((x) => x === 'ok')).toBe(true);
+    expect(tries() - t0).toBe(1);
+    // I4: neither password (nor anything derived from it) is logged
+    expect(logs.join(' ')).not.toMatch(new RegExp(`${WRONG}|${RIGHT}`, 'i'));
+    await svc.dispose();
+  });
+
+  it('a raw driver (ACR122U-like virtual reader) is spared the same way', async () => {
+    const { svc, uid, logs } = await protectedTag('acr122');
+    expect((await svc.readTag({ ntagPassword: WRONG })).unitStatus[AUTH0]).toBe('denied');
+    expect(skipped(logs)).toBe(0); // sent once
+    const res = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(AUTH0, '0A0B0C0D')], allowProtected: false, verify: true, ntagPassword: WRONG });
+    expect(res.failed).toEqual([{ unit: AUTH0, error: 'ACCESS_DENIED' }]);
+    expect((await svc.readTag({ ntagPassword: WRONG })).unitStatus[AUTH0]).toBe('denied');
+    expect(skipped(logs)).toBe(2); // not sent by the write nor by the read back
+    expect((await svc.readTag({ ntagPassword: RIGHT })).unitStatus.every((x) => x === 'ok')).toBe(true);
+    await svc.dispose();
+  });
+
+  it('forgotten when the tag leaves the reader: placed again, the same password is sent once more', async () => {
+    const { svc, sim } = await protectedTag('pasori4');
+    const t0 = sim.tag!.pwdAuthFailures;
+    await svc.readTag({ ntagPassword: WRONG });
+    await svc.readTag({ ntagPassword: WRONG });
+    expect(sim.tag!.pwdAuthFailures - t0).toBe(1);
+    await svc.simulatorTap(false);
+    await statusWhere(svc, (x) => x.cardState === 'absent');
+    await svc.simulatorTap(true);
+    await statusWhere(svc, (x) => x.cardState === 'ready');
+    await svc.readTag({ ntagPassword: WRONG });
+    expect(sim.tag!.pwdAuthFailures - t0).toBe(2);
+    await svc.dispose();
+  });
+
+  it('a write that changes the password: the old one is not sent again (RAW-1), the new one opens the tag', async () => {
+    const { svc, sim, uid } = await protectedTag('pasori4');
+    const p = ntagPages('NTAG213');
+    const t0 = sim.tag!.pwdAuthFailures;
+    const changed = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(p.pwd, 'A1B2C3D4'), u(p.pack, '12340000')], allowProtected: true, verify: true, ntagPassword: RIGHT });
+    expect(changed.written).toEqual([p.pwd, p.pack]);
+    // e.g. the binary editor's re-read with the password the operator typed before
+    const old = await svc.readTag({ ntagPassword: RIGHT });
+    expect(old.unitStatus[AUTH0]).toBe('denied');
+    expect(sim.tag!.pwdAuthFailures - t0, 'the replaced password is not sent').toBe(0);
+    const opened = await svc.readTag({ ntagPassword: 'A1B2C3D4' });
+    expect(opened.unitStatus.every((x) => x === 'ok')).toBe(true);
+    expect(sim.tag!.pwdAuthFailures - t0).toBe(0);
+    await svc.dispose();
+  });
+});
+
+describe('CLI review (2026-11-22): the tag answer to the password, and the record kept across processes (deps.refusedPasswords)', () => {
+  // (1) The service now reports what the tag answered to the PWD_AUTH it sent
+  //     (TagImage.ntag.auth / WriteResult.ntagAuth): a caller never has to guess it from
+  //     the pages - which said nothing for a tag with write protection only (PROT = 0)
+  //     or AUTH0 = FF, so a wrong password to such a tag was never recorded.
+  // (2) The record of refused passwords in userData (refused-passwords.json) is looked
+  //     at / written by the service itself, so the window's own reads and writes (IPC)
+  //     and the commands share it: the window used to keep only its memory, which a
+  //     re-placement or a restart forgets.
+  const WRONG = 'DEADBEEF';
+  const RIGHT = '12345678';
+  const NEW = 'A1B2C3D4';
+  const AUTH0 = 16;
+  /** Stand-in safeStorage (reversible, never the plain text). */
+  const secure = {
+    isEncryptionAvailable: () => true,
+    encryptString: (t: string) => Buffer.from(`E:${Buffer.from(t).toString('base64').split('').reverse().join('')}`),
+    decryptString: (b: Buffer) => Buffer.from(b.toString().slice(2).split('').reverse().join(''), 'base64').toString(),
+  };
+  let dir = '';
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'nfcts-svc-refused-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const fileStore = () => createRefusedPasswordStore({ filePath: join(dir, 'refused-passwords.json'), secure });
+
+  /** A PaSoRi 4.0 look-alike (raw session: PWD_AUTH tries are counted) with an NTAG213 protected from AUTH0. */
+  async function armed(opts: { protectRead: boolean; record?: RefusedPasswordRecord | null; sim?: SimulatorBackend }) {
+    const logs: string[] = [];
+    const sim = opts.sim ?? createSimulatorBackend();
+    sim.setRawSession(true);
+    const record = opts.record === undefined ? await fileStore() : opts.record;
+    const svc = createNfcService(makeDeps({ log: (m: string) => logs.push(m), ...(record ? { refusedPasswords: record } : {}) }), {
+      pcsc: false,
+      simulator: sim,
+      driverMode: 'storage',
+    });
+    if (!opts.sim) await svc.simulatorNewTag('NTAG213');
+    else await svc.setSimulator({ enabled: true });
+    await statusWhere(svc, (x) => x.cardState === 'ready');
+    const img = await svc.readTag({});
+    if (!opts.sim) {
+      const writes = buildNtagPasswordWrites('NTAG213', img.data, { password: RIGHT, pack: 'ABCD', auth0: AUTH0, protectRead: opts.protectRead, authLimit: 0 });
+      expect((await svc.writeTag({ kind: 'NTAG213', expectedUid: img.uid, writes, allowProtected: true, verify: true })).failed).toEqual([]);
+    }
+    return { svc, sim, uid: img.uid, logs, record, tries: () => sim.tag!.pwdAuthFailures };
+  }
+
+  for (const protectRead of [false, true]) {
+    it(`read (PROT = ${protectRead ? 1 : 0}): auth 'rejected' / 'accepted' / null as the tag answered; absent without a password`, async () => {
+      const { svc, tries } = await armed({ protectRead, record: null });
+      const t0 = tries();
+      const wrong = await svc.readTag({ ntagPassword: WRONG });
+      expect(wrong.ntag?.auth).toBe('rejected');
+      expect(tries() - t0).toBe(1);
+      // write protection only: the pages read all the same - they never told the answer
+      expect(wrong.unitStatus[AUTH0]).toBe(protectRead ? 'denied' : 'ok');
+      // not sent again (memory): null = no PWD_AUTH went out
+      const again = await svc.readTag({ ntagPassword: WRONG });
+      expect(again.ntag?.auth).toBeNull();
+      expect(tries() - t0).toBe(1);
+      expect((await svc.readTag({ ntagPassword: RIGHT })).ntag?.auth).toBe('accepted');
+      const none = await svc.readTag({});
+      expect(none.ntag).toBeDefined();
+      expect('auth' in none.ntag!).toBe(false);
+      await svc.dispose();
+    });
+  }
+
+  it("write: ntagAuth 'rejected' / 'accepted' as the tag answered, also where the pages written do not show it (a page before AUTH0); absent without a password", async () => {
+    const { svc, uid } = await armed({ protectRead: false, record: null });
+    const wrong = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(6, '01020304')], allowProtected: false, verify: true, ntagPassword: WRONG });
+    expect(wrong).toMatchObject({ written: [6], failed: [], ntagAuth: 'rejected' });
+    const skipped = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(6, '05060708')], allowProtected: false, verify: true, ntagPassword: WRONG });
+    expect(skipped.ntagAuth).toBeNull();
+    const right = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(AUTH0, '0A0B0C0D')], allowProtected: false, verify: true, ntagPassword: RIGHT });
+    expect(right).toMatchObject({ written: [AUTH0], ntagAuth: 'accepted' });
+    const none = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(6, '01020304')], allowProtected: false, verify: true });
+    expect('ntagAuth' in none).toBe(false);
+    await svc.dispose();
+  });
+
+  it('a refusal is on file before the read resolves; the next process (and a re-placement) does not send it; a password taken forgets the tag', async () => {
+    const { svc, sim, uid, record, tries, logs } = await armed({ protectRead: false });
+    const t0 = tries();
+    await svc.readTag({ ntagPassword: WRONG });
+    expect(tries() - t0).toBe(1);
+    expect(record!.has(uid, WRONG)).toBe(true);
+    expect(record!.has(uid, RIGHT)).toBe(false);
+
+    // the tag lifted and placed again: the memory forgets, the file does not
+    await svc.simulatorTap(false);
+    await statusWhere(svc, (x) => x.cardState === 'absent');
+    await svc.simulatorTap(true);
+    await statusWhere(svc, (x) => x.cardState === 'ready');
+    expect((await svc.readTag({ ntagPassword: WRONG })).ntag?.auth).toBeNull();
+    expect(tries() - t0, 'not sent after a re-placement').toBe(1);
+    await svc.dispose();
+
+    // another process: a new service and a new store on the same file
+    const next = await armed({ protectRead: false, record: await fileStore(), sim });
+    expect((await next.svc.readTag({ ntagPassword: WRONG })).ntag?.auth).toBeNull();
+    const w = await next.svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(AUTH0, '0A0B0C0D')], allowProtected: false, verify: false, ntagPassword: WRONG });
+    expect(w).toMatchObject({ written: [], failed: [{ unit: AUTH0, error: 'ACCESS_DENIED' }], ntagAuth: null });
+    expect(tries() - t0, 'not sent by another process either').toBe(1);
+    expect(next.logs.filter((l) => /refused that password before/.test(l)).length).toBe(2);
+
+    // the right password is taken: the tag's records are forgotten
+    expect((await next.svc.readTag({ ntagPassword: RIGHT })).ntag?.auth).toBe('accepted');
+    expect(next.record!.has(uid, WRONG)).toBe(false);
+    // I4: neither password is in a log line
+    expect([...logs, ...next.logs].join(' ')).not.toMatch(new RegExp(`${WRONG}|${RIGHT}`, 'i'));
+    await next.svc.dispose();
+  });
+
+  it('forgetRefusedPasswords (the binary editor button 記録を消す): memory and file forgotten, the password goes out again', async () => {
+    const { svc, uid, record, tries } = await armed({ protectRead: false });
+    const t0 = tries();
+    await svc.readTag({ ntagPassword: WRONG });
+    expect(record!.has(uid, WRONG)).toBe(true);
+    expect((await svc.readTag({ ntagPassword: WRONG })).ntag?.auth).toBeNull(); // kept: not sent
+    expect(tries() - t0).toBe(1);
+    await svc.forgetRefusedPasswords(uid.toLowerCase());
+    expect(record!.has(uid, WRONG)).toBe(false);
+    expect((await svc.readTag({ ntagPassword: WRONG })).ntag?.auth).toBe('rejected'); // sent again
+    expect(tries() - t0).toBe(2);
+    await svc.dispose();
+  });
+
+  it('the window (IPC) does not send a password a command recorded; a write refusal is recorded too', async () => {
+    const { svc, uid, record, tries } = await armed({ protectRead: true });
+    const t0 = tries();
+    // `nfcts read --request` (another process) recorded it while the window was closed
+    await record!.add(uid, WRONG);
+    const img = await svc.readTag({ ntagPassword: WRONG });
+    expect(img.unitStatus[AUTH0]).toBe('denied');
+    expect(img.ntag?.auth).toBeNull();
+    expect(tries() - t0).toBe(0);
+
+    const other = 'CAFEF00D';
+    const w = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(AUTH0, '0A0B0C0D')], allowProtected: false, verify: false, ntagPassword: other });
+    expect(w).toMatchObject({ failed: [{ unit: AUTH0, error: 'ACCESS_DENIED' }], ntagAuth: 'rejected' });
+    expect(record!.has(uid, other)).toBe(true);
+    expect(tries() - t0).toBe(1);
+    await svc.dispose();
+  });
+
+  it('a write that changes the PWD: the tag is forgotten on file and the old password recorded (the new one opens it)', async () => {
+    const { svc, uid, record, tries } = await armed({ protectRead: true });
+    await record!.add(uid, NEW); // refused once, long ago
+    const p = ntagPages('NTAG213');
+    const t0 = tries();
+    const changed = await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(p.pwd, NEW), u(p.pack, '12340000')], allowProtected: true, verify: true, ntagPassword: RIGHT });
+    expect(changed).toMatchObject({ written: [p.pwd, p.pack], ntagAuth: 'accepted' });
+    expect(record!.has(uid, NEW)).toBe(false);
+    expect(record!.has(uid, RIGHT)).toBe(true);
+    expect((await svc.readTag({ ntagPassword: NEW })).unitStatus.every((x) => x === 'ok')).toBe(true);
+    expect(tries() - t0).toBe(0);
+    await svc.dispose();
+  });
+
+  it('the read / write resolves only after the record is written (the next command must see it)', async () => {
+    const set = new Set<string>();
+    const slow: RefusedPasswordRecord = {
+      has: (uid, pw) => set.has(`${uid}|${pw}`),
+      add: (uid, pw) => new Promise((resolve) => setTimeout(() => resolve(void set.add(`${uid}|${pw}`)), 30)),
+      forget: (uid) =>
+        new Promise((resolve) =>
+          setTimeout(() => {
+            for (const k of [...set]) if (k.startsWith(`${uid}|`)) set.delete(k);
+            resolve();
+          }, 30),
+        ),
+    };
+    const { svc, uid } = await armed({ protectRead: true, record: slow });
+    await svc.readTag({ ntagPassword: WRONG });
+    expect(slow.has(uid, WRONG), 'read').toBe(true);
+    await svc.writeTag({ kind: 'NTAG213', expectedUid: uid, writes: [u(AUTH0, '0A0B0C0D')], allowProtected: false, verify: false, ntagPassword: 'CAFEF00D' });
+    expect(slow.has(uid, 'CAFEF00D'), 'write').toBe(true);
+    await svc.dispose();
+  });
+
+  it('a record that cannot be written: the read still resolves, the failure is logged without the password or the UID', async () => {
+    const failing: RefusedPasswordRecord = {
+      has: () => false,
+      add: () => Promise.reject(new Error('disk full')),
+      forget: () => Promise.resolve(),
+    };
+    const { svc, uid, logs } = await armed({ protectRead: true, record: failing });
+    const img = await svc.readTag({ ntagPassword: WRONG });
+    expect(img.ntag?.auth).toBe('rejected');
+    const line = logs.find((l) => /record of refused passwords could not be updated/.test(l));
+    expect(line).toBeDefined();
+    expect(logs.join(' ')).not.toMatch(new RegExp(`${WRONG}|${uid}`, 'i'));
+    // the memory still spares the tag in this process
+    expect((await svc.readTag({ ntagPassword: WRONG })).ntag?.auth).toBeNull();
+    await svc.dispose();
+  });
 });
 
 describe('MIFARE Classic read/write', () => {

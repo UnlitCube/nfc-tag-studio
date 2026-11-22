@@ -2,7 +2,7 @@
 // Pure TypeScript: no Node, no DOM.
 
 import { bytesToHex, hexToBytes } from '../hex';
-import { type TagKind, factoryImage, isNtag, specFor, ntagPages, mifareDataBlocks } from '../tags';
+import { type TagKind, factoryImage, isType2, specFor, type2Layout, mifareDataBlocks } from '../tags';
 import type { TagImage, UnitStatus } from '../types';
 import { allZero } from './_util';
 
@@ -58,13 +58,13 @@ export function diffUnits(kind: TagKind, a: Uint8Array, b: Uint8Array): number[]
 
 /**
  * True when the writable data area carries no operator data:
- * NTAG - user area has no NDEF message with records (empty TLV 03 00 or all zero);
+ * NTAG (NTAG21x and NTAG203) - user area has no NDEF message with records (empty TLV 03 00 or all zero);
  * MIFARE - every readable data block (excluding block 0 and trailers) is all zero.
  */
 export function isBlankDataArea(kind: TagKind, data: Uint8Array): boolean {
-  if (isNtag(kind)) {
-    const p = ntagPages(kind);
-    const user = data.slice(4 * 4, (p.userLast + 1) * 4);
+  if (isType2(kind)) {
+    const l = type2Layout(kind);
+    const user = data.slice(l.userFirst * 4, (l.userLast + 1) * 4);
     let i = 0;
     while (i < user.length) {
       const t = user[i];

@@ -2,7 +2,7 @@
 // Builds on the layout facts in ../tags.ts (integrator-owned).
 
 import { concatBytes } from '../hex';
-import { isNtag, specFor } from '../tags';
+import { isType2, specFor } from '../tags';
 import type { TagKind } from '../tags';
 import { NdefError } from './types';
 import type { Type2TlvScan } from './types';
@@ -11,10 +11,14 @@ const TLV_NULL = 0x00;
 const TLV_NDEF = 0x03;
 const TLV_TERMINATOR = 0xfe;
 
-/** NDEF data area the NTAG Capability Container declares (bytes): 213=144, 215=496, 216=872. */
+/**
+ * NDEF data area the NTAG Capability Container declares (bytes): 213=144, 215=496,
+ * 216=872, NTAG203=144 (CC E1 10 12 00, NXP NTAG203 data sheet Table 7 and a real tag).
+ */
 function ccNdefBytes(kind: TagKind): number {
   switch (kind) {
     case 'NTAG213':
+    case 'NTAG203':
       return 144;
     case 'NTAG215':
       return 496;
@@ -121,7 +125,7 @@ export function type2Capacity(kind: TagKind): number {
  * NDEF TLV + terminator, rest zero. Throws NdefError when it does not fit.
  */
 export function buildType2UserArea(kind: TagKind, message: Uint8Array): Uint8Array {
-  if (!isNtag(kind)) throw new NdefError(`${kind} は NFC Forum Type 2（NTAG）ではありません`);
+  if (!isType2(kind)) throw new NdefError(`${kind} は NFC Forum Type 2（NTAG）ではありません`);
   const cap = type2Capacity(kind);
   if (message.length > cap) {
     throw new NdefError(`NDEF メッセージが大きすぎます（${message.length} バイト > 上限 ${cap} バイト）`);
@@ -133,6 +137,6 @@ export function buildType2UserArea(kind: TagKind, message: Uint8Array): Uint8Arr
 
 /** Default NTAG Capability Container (page 3): E1 10 <size/8> 00. */
 export function defaultCc(kind: TagKind): Uint8Array {
-  if (!isNtag(kind)) throw new NdefError(`${kind} は NFC Forum Type 2（NTAG）ではありません`);
+  if (!isType2(kind)) throw new NdefError(`${kind} は NFC Forum Type 2（NTAG）ではありません`);
   return Uint8Array.from([0xe1, 0x10, ccNdefBytes(kind) / 8, 0x00]);
 }

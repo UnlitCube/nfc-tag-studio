@@ -28,8 +28,8 @@ export const ERROR_MESSAGES: Record<ErrorCode, { ja: string; en: string }> = {
     en: 'A different tag than the one that was read is on the reader, so writing was cancelled. Put the original tag back, or read the current tag first.',
   },
   UNSUPPORTED_TAG: {
-    ja: 'このタグの種類には対応していません（対応しているのは NTAG213/215/216・MIFARE Classic 1K/4K・FeliCa Lite-S です）。',
-    en: 'This tag type is not supported (supported: NTAG213/215/216, MIFARE Classic 1K/4K, FeliCa Lite-S).',
+    ja: 'このタグの種類には対応していません（対応しているのは NTAG213/215/216・NTAG203・MIFARE Classic 1K/4K・FeliCa Lite-S です）。',
+    en: 'This tag type is not supported (supported: NTAG213/215/216, NTAG203, MIFARE Classic 1K/4K, FeliCa Lite-S).',
   },
   AUTH_FAILED: {
     ja: '認証に失敗しました。パスワードまたは鍵が正しいか確かめてください。',
@@ -90,8 +90,9 @@ export const ERROR_MESSAGES: Record<ErrorCode, { ja: string; en: string }> = {
     en: 'This operation is available only in advanced mode. Turn on advanced mode in Settings.',
   },
   READER_NO_AUTH: {
-    ja: 'このリーダー（Sony PaSoRi などのストレージ方式）ではパスワード認証ができません。パスワードで保護したタグの読み書きには、ACR122U などのリーダーが必要です。',
-    en: 'This reader (a storage-only reader such as Sony PaSoRi) cannot authenticate with a password. Reading or writing password-protected tags needs a reader such as the ACR122U.',
+    // D16 (2026-11-22): a Sony PaSoRi 4.0 authenticates through a raw session; a 3.0 cannot.
+    ja: 'このリーダー（Sony PaSoRi 3.0 などのストレージ方式だけのリーダー）ではパスワード認証ができません。パスワードで保護したタグの読み書きには、Sony PaSoRi 4.0 や ACR122U などのリーダーが必要です。',
+    en: 'This reader (a storage-only reader such as a Sony PaSoRi 3.0) cannot authenticate with a password. Reading or writing password-protected tags needs a reader such as a Sony PaSoRi 4.0 or an ACR122U.',
   },
   FORBIDDEN_UNIT: {
     ja: 'UID と製造ブロックは書き換えられません（タグの製造時に決まる読み取り専用の領域です）。',

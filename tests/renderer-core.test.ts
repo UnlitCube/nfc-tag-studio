@@ -23,6 +23,7 @@ import {
 } from '../src/renderer/src/store/app';
 import { unitList, unitCount } from '../src/renderer/src/lib/units';
 import { autoReadDecision, placementKey, type AutoReadInput } from '../src/renderer/src/lib/autoRead';
+import { translate } from '../src/renderer/src/i18n';
 
 type OpsModule = typeof import('../src/renderer/src/lib/ops');
 let ops: OpsModule;
@@ -545,6 +546,88 @@ describe('writeWithConfirm', () => {
 });
 
 // ---------------------------------------------------------------------------
+// D16 review RAW-1 (AUTHLIM): the re-read after a write that changed the password
+// ---------------------------------------------------------------------------
+
+describe('the re-read after a write never sends the password the write replaced (D16-RAW-1)', () => {
+  const PWD = 0x2b; // NTAG213
+  const PACK = 0x2c;
+  const OLD = '12345678';
+  const NEW = 'A1B2C3D4';
+  const pwReq = (): WriteRequest => ({
+    kind: 'NTAG213',
+    expectedUid: UID_A,
+    writes: [page(PWD, 0xa1, 0xb2, 0xc3, 0xd4), page(PACK, 0xab, 0xcd, 0, 0)],
+    allowProtected: true,
+    verify: true,
+    ntagPassword: OLD,
+  });
+
+  it('ntagPasswordAfterWrite / readbackOptions (pure)', () => {
+    const req = pwReq();
+    expect(ops.ntagPasswordAfterWrite(req, result(req))).toBe(NEW);
+    // the PWD page refused / not tried / the write stopped: which password the tag has is not known
+    expect(ops.ntagPasswordAfterWrite(req, result(req, { written: [PACK], failed: [{ unit: PWD, error: 'WRITE_FAILED' }] }))).toBeNull();
+    expect(ops.ntagPasswordAfterWrite(req, result(req, { written: [], notAttempted: [PWD, PACK], aborted: 'CARD_REMOVED' }))).toBeNull();
+    // no PWD page in the write / not an NTAG
+    const other: WriteRequest = { ...req, writes: [page(6)] };
+    expect(ops.ntagPasswordAfterWrite(other, result(other))).toBeUndefined();
+    expect(ops.readbackOptions(other, result(other), { ntagPassword: OLD })).toEqual({ ntagPassword: OLD });
+
+    expect(ops.readbackOptions(req, result(req), { ntagPassword: OLD })).toEqual({ ntagPassword: NEW });
+    expect(ops.readbackOptions(req, result(req, { written: [PACK], failed: [{ unit: PWD, error: 'WRITE_FAILED' }] }), { ntagPassword: OLD })).toEqual({});
+    // no readOptions: the request's password is the one replaced
+    expect(ops.readbackOptions(req, result(req), undefined)).toMatchObject({ ntagPassword: NEW });
+    // a write without a password is read back without one
+    expect(ops.readbackOptions({ ...req, ntagPassword: undefined }, result(req), {})).toEqual({});
+  });
+
+  it('writeWithConfirm: the re-read uses the NEW password, or none when the PWD page is not confirmed', async () => {
+    openEdited(ntagImage(), []);
+    const req = pwReq();
+    handlers.writeTag = () => result(req);
+    handlers.readTag = () => ntagImage();
+    await ops.writeWithConfirm(req, { ...UI, readOptions: { ntagPassword: OLD } });
+    expect(calls.readTag).toHaveLength(1);
+    expect(calls.readTag[0][0]).toEqual({ ntagPassword: NEW });
+
+    delete calls.readTag;
+    handlers.writeTag = () => result(req, { written: [PACK], failed: [{ unit: PWD, error: 'WRITE_FAILED' }] });
+    await ops.writeWithConfirm(req, { ...UI, readOptions: { ntagPassword: OLD } });
+    expect(calls.readTag[0][0]).toEqual({});
+    expect(JSON.stringify(calls.readTag)).not.toContain(OLD);
+  });
+
+  it('review N1: the result says when it is not known which password the tag has now (ja / en)', async () => {
+    const req = pwReq();
+    const unknown = result(req, { written: [PACK], failed: [{ unit: PWD, error: 'WRITE_FAILED' }] });
+    const refused = result(req, { written: [PACK], failed: [{ unit: PWD, error: 'ACCESS_DENIED' }] });
+    const untried = result(req, { written: [], failed: [], notAttempted: [PWD, PACK], aborted: 'CARD_REMOVED' });
+    expect(ops.ntagPasswordUnknownAfterWrite(req, unknown)).toBe(true);
+    expect(ops.ntagPasswordUnknownAfterWrite(req, refused)).toBe(true); // a refused WRITE may have been an ACK not heard
+    expect(ops.ntagPasswordUnknownAfterWrite(req, result(req)), 'written: the new one').toBe(false);
+    expect(ops.ntagPasswordUnknownAfterWrite(req, untried), 'never tried: still the old one').toBe(false);
+    const other: WriteRequest = { ...req, writes: [page(6)] };
+    expect(ops.ntagPasswordUnknownAfterWrite(other, result(other)), 'the PWD page not in the write').toBe(false);
+
+    for (const lang of ['ja', 'en'] as const) {
+      const line = translate(lang, 'op.write.pwdUnknown');
+      expect(line).toMatch(lang === 'ja' ? /どちらか/ : /either/);
+      expect(ops.buildWriteOutcome(req, unknown, [], { lang, now: 1 }).lines).toContain(line);
+      expect(ops.buildWriteOutcome(req, result(req), [], { lang, now: 1 }).lines).not.toContain(line);
+      expect(ops.buildWriteOutcome(req, untried, [], { lang, now: 1 }).lines).not.toContain(line);
+    }
+
+    // through writeWithConfirm: the persistent result carries it
+    openEdited(ntagImage(), []);
+    handlers.writeTag = () => unknown;
+    handlers.readTag = () => ntagImage();
+    await ops.writeWithConfirm(req, { ...UI, readOptions: { ntagPassword: OLD } });
+    expect(useAppStore.getState().lastWrite!.lines).toContain(translate('ja', 'op.write.pwdUnknown'));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // units wording (FLOW-16)
 // ---------------------------------------------------------------------------
 
@@ -717,6 +800,15 @@ describe('TagOnReader / LastWriteCallout render', () => {
     expect(html).toContain('置き直してください');
     expect(html).toContain('UID 04:A1:B2:C3:D4:E5:F6');
     expect(html).toContain('aria-label="閉じる"');
+  });
+
+  it('2026-11-22: a FeliCa write protection written on a Sony PaSoRi 4.0 takes effect on the next read - no "place it again"', async () => {
+    useAppStore.setState({
+      lastWrite: { at: 0, tone: 'ok', title: 'タグに書き込みました', lines: ['1 ブロックを書き込みました'], uid: '012E412872D2A0FF', kind: 'FELICA_LITE_S', reactivate: true, reactivateNext: true },
+    });
+    const html = await renderWith('last');
+    expect(html).toContain('次にタグを読み書きしたときから有効になります');
+    expect(html).not.toContain('置き直してください');
   });
 });
 
@@ -1305,5 +1397,32 @@ describe('TagOnReader: an unreadable tag whose UID was read says which tag it is
     } finally {
       appStoreApi.getInitialState = saved;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-22: when protection settings take effect (Sony PaSoRi 4.0 + FeliCa Lite-S)
+// ---------------------------------------------------------------------------
+
+describe('protection takes effect on the next read (a PaSoRi 4.0 latches FeliCa write protection per connection)', () => {
+  it('only FeliCa on a reader with a raw session (the PaSoRi 4.0); NTAG and the PaSoRi 3.0 keep "place it again"', async () => {
+    const { protectionTakesEffectNextRead } = await import('../src/renderer/src/lib/readerState');
+    const on = { activeRawSession: true } as ReaderStatus;
+    const off = { activeRawSession: false } as ReaderStatus;
+    expect(protectionTakesEffectNextRead(on, 'FELICA_LITE_S')).toBe(true);
+    expect(protectionTakesEffectNextRead(on, 'NTAG213')).toBe(false); // not measured for NTAG over storage: safe side
+    expect(protectionTakesEffectNextRead(off, 'FELICA_LITE_S')).toBe(false);
+    expect(protectionTakesEffectNextRead(null, 'FELICA_LITE_S')).toBe(false);
+    expect(protectionTakesEffectNextRead(on, null)).toBe(false);
+  });
+
+  it('the write result carries it only when protection was written and something was written', () => {
+    const req: WriteRequest = { kind: 'FELICA_LITE_S', expectedUid: '012E412872D2A0FF', writes: [{ unit: 15, data: new Uint8Array(16) }], allowProtected: true, verify: true };
+    const ok: WriteResult = { uid: '012E412872D2A0FF', written: [15], failed: [], verified: true, mismatched: [], aborted: null, notAttempted: [] };
+    const none: WriteResult = { ...ok, written: [], failed: [{ unit: 15, error: 'WRITE_FAILED' }] };
+    expect(ops.buildWriteOutcome(req, ok, [], { lang: 'ja', now: 1, reactivateAfter: true, reactivateNext: true })).toMatchObject({ reactivate: true, reactivateNext: true });
+    expect(ops.buildWriteOutcome(req, ok, [], { lang: 'ja', now: 1, reactivateAfter: true }).reactivateNext).toBeUndefined();
+    expect(ops.buildWriteOutcome(req, ok, [], { lang: 'ja', now: 1, reactivateNext: true }).reactivateNext).toBeUndefined();
+    expect(ops.buildWriteOutcome(req, none, [], { lang: 'ja', now: 1, reactivateAfter: true, reactivateNext: true }).reactivateNext).toBeUndefined();
   });
 });

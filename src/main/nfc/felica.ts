@@ -20,7 +20,7 @@ import {
 } from '@shared/felica';
 import type { UnitStatus } from '@shared/types';
 import { OpError } from '../errors';
-import { isSuccessSw } from './apdu';
+import { isSuccessSw, swHex, type Sw } from './apdu';
 import type { ReaderIo } from './driver';
 import { isLinkLost, PresenceGuard, runUnitWrites, type UnitWriteOutcome } from './unit-ops';
 
@@ -32,6 +32,38 @@ export interface FelicaReadResult {
 }
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('').toUpperCase();
+
+/**
+ * A storage FF B0 / FF D6 refused because of the FeliCa service the reader has
+ * selected. Measured 2026-11-22 on a Sony PaSoRi 4.0 + FeliCa Lite-S: the reader
+ * answers a refusal with the card's two status flags as the data and SW 62 8A (FF B0)
+ * / 63 8A (FF D6). Status flag 2 = A6 ("illegal service code list"): the selected
+ * service does not allow this. The reader starts on a read-only service (FF D6 is
+ * refused until SELECT FILE picks 0x0009) and keeps the service selected last - by this
+ * app or another one - across connections, power-downs and the card being placed
+ * again (so across cards). A block the card has not
+ * (or one it does not let be written) is A8 instead. A PaSoRi 3.0 writes with no
+ * SELECT FILE and refuses with 91 00 and no data, so this never matches there.
+ */
+export function felicaWrongService(r: { data: Uint8Array; sw: Sw }): boolean {
+  return !isSuccessSw(r.sw) && r.data.length === 2 && r.data[0] !== 0x00 && r.data[1] === 0xa6;
+}
+
+/**
+ * Run a storage FF B0 / FF D6; refused for the selected service (felicaWrongService),
+ * select `service` and run it once more. Not again when this connection selected that
+ * service already (the card refuses it for another reason).
+ */
+async function withFelicaService(
+  io: ReaderIo,
+  service: number,
+  op: () => Promise<{ data: Uint8Array; sw: Sw }>,
+): Promise<{ data: Uint8Array; sw: Sw }> {
+  const r = await op();
+  if (!felicaWrongService(r) || io.felicaService === service) return r;
+  if (!(await io.selectFelicaService(service))) return r;
+  return op();
+}
 
 /**
  * One FeliCa block read:
@@ -51,8 +83,10 @@ async function readBlockOutcome(io: ReaderIo, idm: Uint8Array, block: number, se
       return r.blocks[0];
     }
     // Storage driver: FF B0 00 <block> 10 -> FeliCa Read Without Encryption. A
-    // block the card errors on (e.g. MC via the wrong service) comes back as SW 91 00.
-    const { data, sw } = await io.readBinarySw(block, 16);
+    // block the card errors on comes back as SW 91 00 (PaSoRi 3.0) or the FeliCa
+    // status flags + 62 8A (PaSoRi 4.0). A service another read / app left selected
+    // that cannot read this block: select the read-only service and read once more.
+    const { data, sw } = await withFelicaService(io, service, () => io.readBinarySw(block, 16));
     if (!isSuccessSw(sw)) return 'refused';
     return data.length >= 16 ? data.subarray(0, 16) : 'refused';
   } catch (e) {
@@ -176,6 +210,33 @@ export async function writeFelica(
   writes: { unit: number; data: Uint8Array }[],
   opts: FelicaOpOptions = {},
 ): Promise<FelicaWriteResult> {
+  const sent = { ffd6: false };
+  try {
+    return await writeFelicaUnits(io, kind, idm, writes, opts, sent);
+  } finally {
+    // The reader keeps the service selected last for every later connection, card and
+    // app, and with 0x0009 selected the read-only system blocks (D_ID 0x83, WCNT 0x90,
+    // CRC_CHECK 0xA0) answer A8 (measured 2026-11-22, PaSoRi 4.0). Leave it on the
+    // read-only service it starts on (as after plugging it in): when this connection
+    // selected 0x0009, and - on a reader known to keep the selection - after every FF D6,
+    // even one that needed no SELECT FILE. That also puts back a 0x0009 an earlier write
+    // could not undo (the tag was lifted mid-write: the SELECT FILE below cannot reach
+    // the reader then - 2026-11-22 review). Nothing is sent on a PaSoRi 3.0 (it never
+    // selects) or a raw driver.
+    if (!io.rawCommands && (io.felicaService === FELICA_SERVICE_RW || (io.keepsFelicaService && sent.ffd6))) {
+      await io.selectFelicaService(FELICA_SERVICE_RO).catch(() => false);
+    }
+  }
+}
+
+async function writeFelicaUnits(
+  io: ReaderIo,
+  kind: TagKind,
+  idm: Uint8Array,
+  writes: { unit: number; data: Uint8Array }[],
+  opts: FelicaOpOptions,
+  sent: { ffd6: boolean },
+): Promise<FelicaWriteResult> {
   return runUnitWrites(
     writes,
     async (w) => {
@@ -188,9 +249,18 @@ export async function writeFelica(
         }
       } else {
         // Storage driver: FF D6 00 <block> 10 <16B> -> FeliCa Write Without
-        // Encryption. A write-protected block is rejected by the card as SW 91 00,
-        // which updateBinary surfaces as WRITE_FAILED (so protection is detected).
-        await io.updateBinary(block, w.data);
+        // Encryption. A PaSoRi 4.0 writes with the service it has selected: refused
+        // for that (A6), select the read/write service 0x0009 and write once more
+        // (felicaWrongService). A write-protected block is refused by the card - SW 91 00
+        // (PaSoRi 3.0) or its status flags + 63 8A (4.0) - and reported as
+        // WRITE_FAILED on every reader, as on the raw channel (63 xx would read as
+        // "password or key needed", which no FeliCa block is).
+        sent.ffd6 = true;
+        const r = await withFelicaService(io, FELICA_SERVICE_RW, () => io.updateBinarySw(block, w.data));
+        if (!isSuccessSw(r.sw)) {
+          const flags = r.data.length === 2 ? ` (FeliCa status ${r.data[0].toString(16)}/${r.data[1].toString(16)})` : '';
+          throw new OpError('WRITE_FAILED', `block ${block.toString(16)} SW ${swHex(r.sw)}${flags}`);
+        }
       }
     },
     undefined,

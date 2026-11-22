@@ -2,7 +2,7 @@
 // not re-export this file). Pure TypeScript: no Node, no DOM (TextDecoder ok).
 
 import { bytesToHex, hexToBytes } from '../hex';
-import { type TagKind, isNtag } from '../tags';
+import { type TagKind, isType2 } from '../tags';
 
 /** True when every byte is zero. */
 export function allZero(b: Uint8Array): boolean {
@@ -12,11 +12,11 @@ export function allZero(b: Uint8Array): boolean {
 
 /**
  * UID bytes read out of a raw memory image:
- *  - NTAG: 7 bytes from pages 0-1 (page0 bytes 0-2, page1 bytes 0-3); byte 3 is BCC0.
+ *  - NTAG (NTAG21x and NTAG203): 7 bytes from pages 0-1 (page0 bytes 0-2, page1 bytes 0-3); byte 3 is BCC0.
  *  - MIFARE Classic: 4 bytes from block 0.
  */
 export function extractUidBytes(kind: TagKind, data: Uint8Array): Uint8Array {
-  if (isNtag(kind)) {
+  if (isType2(kind)) {
     return Uint8Array.from([data[0], data[1], data[2], data[4], data[5], data[6], data[7]]);
   }
   return data.slice(0, 4);

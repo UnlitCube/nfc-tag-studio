@@ -1,6 +1,7 @@
 // Launcher for the REAL-HARDWARE write test (tests/hw). Not part of `npm run e2e`:
 // it writes to the tag on a real reader. Run it only with a tag that may be
-// overwritten (a sacrificial tag), and name that tag's UID:
+// overwritten (a sacrificial tag), and name that tag's UID (a FeliCa Lite-S: its IDm).
+// Each spec skips a tag of another family (hw-ntag-* = NTAG, hw-felica = FeliCa Lite-S):
 //
 //   set NFCTS_HW_WRITE_UID=04A1B2C3D4E5F6   (PowerShell: $env:NFCTS_HW_WRITE_UID = '04A1B2C3D4E5F6'; the value is an example)
 //   npm run hw:write
@@ -11,9 +12,13 @@
 //    (main refuses a write whose expectedUid differs: TAG_CHANGED).
 //  - The active reader must be a real reader that the app judged contactless (the
 //    app never makes a token / YubiKey active, I6), never the virtual one.
-//  - The spec writes the user memory only. Lock bits, CFG, PWD / PACK - which are
-//    irreversible, or cannot be undone on a storage reader such as the PaSoRi - are
+//  - The specs write the user memory only. Lock bits, CFG, PWD / PACK - which are
+//    irreversible, or cannot be undone on a storage reader such as the PaSoRi 3.0 - are
 //    never written. The tag's user memory is restored at the end.
+//    Exceptions: hw-ntag-factory writes PWD / PACK (and CFG only when they already hold
+//    the factory values), and hw-ntag-rawsession (D16, a PaSoRi 4.0 only) arms and
+//    removes password protection - that one runs only with NFCTS_HW_ALLOW_PASSWORD=1 as
+//    well, and its header says how to recover a tag it left protected.
 //  - Each launch gets its own --user-data-dir (no real settings / keys are touched).
 import { _electron as electron, expect, test as base } from '@playwright/test';
 import type { ElectronApplication, Page, TestInfo } from '@playwright/test';

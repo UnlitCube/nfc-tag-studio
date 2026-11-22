@@ -155,9 +155,33 @@ jobs:
           grep -qE '[\\/]koffi[\\/]src[\\/]koffi[\\/]index\.js$' ../asar-list.txt \
             || { echo "::error::koffi の src/koffi/index.js が無い（PC/SC を読み込めない）"; exit 1; }
           if grep -qE '[\\/]src[\\/](main|renderer|shared)[\\/]' ../asar-list.txt; then echo "::error::TypeScript のソースが入っている"; exit 1; fi
+          # コマンド（design-cli §1.5）: exe の隣と zip の根に nfcts.cmd。cmd が読むので ASCII と CRLF
+          # （.gitattributes の既定は LF。*.cmd を CRLF にしていないと、チェックアウトで LF になる）。
+          test -f "$d/nfcts.cmd" || { echo "::error::nfcts.cmd が exe の隣に無い"; exit 1; }
+          # Python は終了コードだけを返す（ランナーの console の文字コードで日本語を出さない）。
+          rc=0
+          python -c "
+          import sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          if 'nfcts.cmd' not in z.namelist(): sys.exit(3)
+          data = z.read('nfcts.cmd')
+          if any(b >= 0x80 for b in data): sys.exit(4)
+          if data.count(b'\n') != data.count(b'\r\n'): sys.exit(5)
+          " "NFC-Tag-Studio-$V-win-x64.zip" || rc=$?
+          case "$rc" in
+            0) ;;
+            3) echo "::error::zip の根に nfcts.cmd が無い"; exit 1 ;;
+            4) echo "::error::nfcts.cmd に ASCII でない文字がある"; exit 1 ;;
+            5) echo "::error::nfcts.cmd の改行が CRLF でない"; exit 1 ;;
+            *) echo "::error::zip の中身を調べられない（$rc）"; exit 1 ;;
+          esac
 
       - name: パッケージ版が起動して画面を出すか
         run: node scripts/smoke-packaged.cjs "release/win-unpacked/NFC Tag Studio.exe" --timeout 90
+
+      # 窓を出さないコマンド（--cli --）: stdout の JSON・終了コード・標準入力・nfcts.cmd・portable を断る（design-cli §7.4）
+      - name: パッケージ版のコマンド（--cli --）
+        run: node scripts/smoke-cli-packaged.cjs "release/win-unpacked/NFC Tag Studio.exe"
 
       - name: electron のキャッシュを保存
         if: always() && steps.cache.outputs.cache-hit != 'true'

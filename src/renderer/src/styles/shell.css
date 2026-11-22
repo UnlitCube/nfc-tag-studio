@@ -258,3 +258,8 @@
   padding-top: 0;
   border-top: none;
 }
+
+/* D16: the originality signature on the home document - break only between 4-byte groups */
+.home-doc-sig-group {
+  white-space: nowrap;
+}

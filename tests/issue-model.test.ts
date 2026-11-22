@@ -883,3 +883,100 @@ describe('readerAuth with no tag uses activeDriver (D11)', () => {
     expect(readerAuth(rs({ card: null, cardState: 'absent', activeDriver: 'transparent' }))).toBe('raw');
   });
 });
+
+describe('readerAuth with a raw session (D16, 2026-11-22: Sony PaSoRi 4.0)', () => {
+  it('a storage reader that opens a raw session can authenticate: raw, with or without a tag', () => {
+    expect(readerAuth(rs({ card: card({ rawCommands: false, rawSession: true, driver: 'storage' }), cardState: 'ready' }))).toBe('raw');
+    expect(readerAuth(rs({ card: null, cardState: 'absent', activeDriver: 'storage', activeRawSession: true }))).toBe('raw');
+  });
+  it('a storage reader without one (PaSoRi 3.0) stays storage', () => {
+    expect(readerAuth(rs({ card: card({ rawCommands: false, rawSession: false, driver: 'storage' }), cardState: 'ready' }))).toBe('storage');
+    expect(readerAuth(rs({ card: null, cardState: 'absent', activeDriver: 'storage', activeRawSession: false }))).toBe('storage');
+    expect(readerAuth(rs({ card: null, cardState: 'absent', activeDriver: 'storage' }))).toBe('storage');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Template file on this screen (design-cli §5.2, 2026-11-22)
+// ---------------------------------------------------------------------------
+
+describe('template file helpers (design-cli §5.2)', async () => {
+  const { templateSaveBlock, templateKeyLabels, keysForTemplate, templateHasSecret, templateFileName } = await import('../src/renderer/src/views/issue/model');
+  const keys = [
+    { id: 'b1', label: '工場出荷時の鍵', masked: 'FF', builtin: true },
+    { id: 'k1', label: '店の鍵', masked: 'A1', builtin: false },
+    { id: 'k2', label: '倉庫の鍵', masked: 'B2', builtin: false },
+    { id: 'k3', label: '倉庫の鍵', masked: 'C3', builtin: false },
+  ];
+
+  it('a duplicate image and a password are never saved; an empty form neither', () => {
+    expect(templateSaveBlock({ template: 'image', templateReady: true, protect: false, seqOk: true })).toBe('image');
+    expect(templateSaveBlock({ template: 'ndef', templateReady: true, protect: true, seqOk: true })).toBe('protect');
+    expect(templateSaveBlock({ template: 'schema', templateReady: false, protect: false, seqOk: true })).toBe('not-ready');
+    expect(templateSaveBlock({ template: 'schema', templateReady: true, protect: false, seqOk: false })).toBe('bad-seq');
+    expect(templateSaveBlock({ template: 'ndef', templateReady: true, protect: false, seqOk: true })).toBeNull();
+  });
+
+  // 2026-11-22 review: a label that names two keys was saved without a word, and the
+  // file then could not be opened (screen: key missing; command: 5 key-label-ambiguous).
+  it('a selected key whose label names more than one key is refused before saving (the file keeps labels only)', async () => {
+    const { ambiguousKeyLabels } = await import('../src/renderer/src/views/issue/model');
+    expect(ambiguousKeyLabels(keys, ['b1', 'k2'])).toEqual(['倉庫の鍵']);
+    expect(ambiguousKeyLabels(keys, ['b1', 'k1'])).toEqual([]);
+    // the same label as a built-in key is just as ambiguous
+    const withBuiltinName = [...keys, { id: 'k4', label: '工場出荷時の鍵', masked: 'D4', builtin: false }];
+    expect(ambiguousKeyLabels(withBuiltinName, ['k4'])).toEqual(['工場出荷時の鍵']);
+    const ok = { template: 'schema' as const, templateReady: true, protect: false, seqOk: true };
+    expect(templateSaveBlock({ ...ok, ambiguousKeyLabels: ambiguousKeyLabels(keys, ['k3']) })).toBe('ambiguous-key');
+    expect(templateSaveBlock({ ...ok, ambiguousKeyLabels: ambiguousKeyLabels(keys, ['k1']) })).toBeNull();
+    // what the screen saves with an ambiguous label: keysForTemplate cannot select it again
+    expect(keysForTemplate(keys, templateKeyLabels(keys, ['k3'])).missing).toEqual(['倉庫の鍵']);
+  });
+
+  it('NDEF records with a placeholder the file refuses are not saved (the file could not be opened again)', async () => {
+    const { unknownPlaceholders, validateIssueTemplate } = await import('../src/shared/issue');
+    const records = [{ kind: 'uri' as const, uri: 'https://example.com/{{seq :6}}' }];
+    const bad = unknownPlaceholders(records);
+    expect(bad).toEqual(['seq :6']);
+    expect(templateSaveBlock({ template: 'ndef', templateReady: true, protect: false, seqOk: true, badPlaceholders: bad })).toBe('bad-placeholder');
+    const file = { format: 'nfc-tag-studio/issue-template', version: 1, id: 'tpl-x', name: 'x', kind: 'NTAG215', template: { type: 'ndef', records }, sequence: { start: 1, step: 1 }, csv: null };
+    expect(validateIssueTemplate(file).ok).toBe(false);
+  });
+
+  it('keys go into the file by label (operator keys only) and come back by label (built-ins always, each label once)', () => {
+    expect(templateKeyLabels(keys, ['b1', 'k1'])).toEqual(['店の鍵']);
+    expect(keysForTemplate(keys, ['店の鍵'])).toEqual({ ids: ['b1', 'k1'], missing: [] });
+    expect(keysForTemplate(keys, ['倉庫の鍵', '無い鍵'])).toEqual({ ids: ['b1'], missing: ['倉庫の鍵', '無い鍵'] });
+  });
+
+  it('a Wi-Fi password in the records is pointed out before saving; file names are safe', () => {
+    expect(templateHasSecret({ type: 'ndef', records: [{ kind: 'wifi', ssid: 'x', auth: 'wpa2-personal', encryption: 'aes', password: 'p', hidden: false }] })).toBe(true);
+    expect(templateHasSecret({ type: 'ndef', records: [{ kind: 'uri', uri: 'https://example.com' }] })).toBe(false);
+    expect(templateFileName('会員証 2026')).toBe('会員証 2026.nfcissue');
+    expect(templateFileName('a/b:c*?')).toBe('a_b_c__.nfcissue');
+    expect(templateFileName('   ')).toBe('template.nfcissue');
+  });
+});
+
+describe('IssueView render: template file buttons', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { useAppStore } = await import('../src/renderer/src/store/app');
+  const { IssueView } = await import('../src/renderer/src/views/issue/IssueView');
+  type St = ReturnType<typeof useAppStore.getState>;
+  const init = useAppStore.getInitialState() as St;
+
+  it('the configuration shows "Open template…" and "Save as template…" (save disabled until there is something to save)', () => {
+    Object.assign(init, {
+      reader: null,
+      issue: { running: false, job: null, issued: 0, last: null },
+      issueRecent: [],
+      issueLastRun: null,
+      settings: DEFAULT_SETTINGS,
+    });
+    const html = renderToStaticMarkup(React.createElement(IssueView));
+    expect(html).toContain('data-testid="issue-template-open"');
+    expect(html).toContain('テンプレートを開く…');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="issue-template-save"|<button[^>]*data-testid="issue-template-save"[^>]*disabled=""/);
+  });
+});

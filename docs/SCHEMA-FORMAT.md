@@ -46,7 +46,7 @@
 
 ### バイトストリームと単位の対応（raw）
 
-- NTAG: `startUnit` のページから 4 バイトずつ連続。ユーザー領域（ページ 4〜`userLast`）に収める。設定ページ・ロック・CC・UID にかかると `PROTECTED_AREA`。
+- NTAG: `startUnit` のページから 4 バイトずつ連続。ユーザー領域（ページ 4〜`userLast`）に収める。設定ページ・ロック・CC・UID にかかると `PROTECTED_AREA`。NTAG203（`tagKinds` に `"NTAG203"`）のユーザー領域はページ 4〜39 で、ページ 40（動的ロック）・41（カウンタ）にかかっても `PROTECTED_AREA`。
 - MIFARE: `startUnit` のブロックから 16 バイトずつ。ブロック 0 とトレーラは飛ばす。`startUnit` 自体がブロック 0 / トレーラなら `PROTECTED_AREA`。収まらなければ `TOO_LARGE_FOR_TAG`。
 
 部分的にしかかからない末尾の単位は、`buildSchemaWrites` が元イメージのバイトを温存する（変化した単位だけを返す）。

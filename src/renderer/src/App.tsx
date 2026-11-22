@@ -17,6 +17,7 @@ import { useShortcuts } from './components/shell/useShortcuts';
 import { Overlays } from './components/Overlays';
 import { ViewActiveContext } from './lib/viewActive';
 import { useAutoRead } from './lib/autoRead';
+import { useExternalOps } from './lib/externalOp';
 import { useT } from './i18n';
 import { HomeView } from './views/home/HomeView';
 import { IssueView } from './views/issue/IssueView';
@@ -114,6 +115,7 @@ export function App() {
   useTheme();
   useShortcuts();
   useAutoRead();
+  useExternalOps(); // toasts for requests of other applications (nfcts) run by this window
   useUnloadGuard();
   useEffect(() => {
     document.documentElement.lang = lang;

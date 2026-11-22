@@ -48,7 +48,11 @@
     "release:notes": "node tools/changelog-section.mjs",
     "docs:check": "node tools/check-docs.mjs",
     "site:build": "node tools/build-site.mjs",
-    "smoke:packaged": "node scripts/smoke-packaged.cjs"
+    "smoke:packaged": "node scripts/smoke-packaged.cjs",
+    "cli": "node scripts/run-cli.cjs",
+    "smoke:cli": "npm run build && node scripts/smoke-cli.cjs",
+    "smoke:cli-packaged": "node scripts/smoke-cli-packaged.cjs",
+    "hw:cli": "npm run build && node tests/hw/cli-hw.cjs"
   },
   "dependencies": {
     "koffi": "^3.3.7"

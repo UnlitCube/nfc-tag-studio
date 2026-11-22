@@ -1,14 +1,15 @@
 # NFC Tag Studio 設計書（正典）
 
-最終更新: 2026-11-12（統合担当。UX 改修の統合: §3・§3.1・§4・§5.1）
+最終更新: 2026-11-22（統合担当。Sony PaSoRi 4.0 の raw session = D16: §3.1。コマンド `nfcts` = D17〜D20: §1・§2・§3・§3.1、正は `docs/CLI.md`）。その前は 2026-11-12（UX 改修の統合: §3・§3.1・§4・§5.1）
 
 ## 1. 目的と範囲
 
 自組織で管理する NFC タグ／カードを、事務員が安全に**発行・編集・バックアップ・一括発行**するための Windows 向け（mac / Linux は副次）デスクトップアプリ。フリー公開予定。
 
-- 対象: NTAG213 / NTAG215 / NTAG216（NFC Forum Type 2）、MIFARE Classic 1K / 4K（鍵は運用者が保有）。
+- 対象: NTAG213 / NTAG215 / NTAG216（NFC Forum Type 2）、NTAG203（旧世代の Type 2。パスワード・CFG なし。2026-11-22）、MIFARE Classic 1K / 4K（鍵は運用者が保有）、FeliCa Lite-S。
 - 読み書き: PC/SC リーダー（ACR122U 系・ACR1252U 系・Identiv・Sony RC-S300 など）。実機が無くても**仮想リーダー（シミュレータ）**で全機能を試せる。
 - 主な機能: 読み取り／バイナリ（hex）編集／NDEF 定義と書き込み／データスキーマ（GUI で組み JSON で保存）による ID の採番と連番発行／CSV からの発行／バックアップ・復元・データ複製／発行台帳（CSV 書き出し）／MIFARE 鍵の管理／アプリ内ヘルプと初回ガイド。
+- ほかのアプリから: 同じ exe の**コマンド**（`"NFC Tag Studio.exe" --cli -- <コマンド>`、人が打つ用に `nfcts.cmd`）で読み取り・NDEF の書き込み・生のバイトの書き込み・テンプレート（`.nfcissue`）からの 1 枚の発行。結果は stdout の JSON と終了コード（D17〜D20、`docs/CLI.md`）。ライブラリは作らない。
 
 ### 1.1 不変条件（実装・文言・ヘルプのすべてで守る）
 
@@ -35,6 +36,12 @@ renderer (React 19 + zustand)  ──window.nfcBridge (Envelope)──▶  prelo
                                                        ├─ nfc/simulator.ts (仮想リーダー・仮想タグ)
                                                        └─ nfc/ntag.ts / mifare.ts / driver.ts / apdu.ts
  src/shared/* … main・renderer・テストが共有する純粋 TS（Node / DOM 非依存）
+
+ほかのアプリ ──"NFC Tag Studio.exe" --cli -- …──▶ main: cli/run.ts（窓を作らない。index.ts の最初の分岐）
+                                                      │  持ち主のパイプ \\.\pipe\nfc-tag-studio.reader-owner（PC 全体で 1 つ）
+                                                      ├─ 画面が起動している → cli/delegate.ts → 画面の main の cli/gui-server.ts が実行（via gui）
+                                                      └─ 誰もいない → パイプを持ち、cli/execute.ts をこのプロセスで実行（via local）
+                                                     どちらも cli/commands/* と同じ NfcService・発行エンジン・台帳を使う
 ```
 
 - tsconfig は 2 つ: `tsconfig.json`（renderer + shared、DOM）／`tsconfig.node.json`（main + preload + shared、Node）。
@@ -66,6 +73,12 @@ renderer (React 19 + zustand)  ──window.nfcBridge (Envelope)──▶  prelo
 | `src/renderer/src/styles/{tokens,base,ui}.css` | トークン（名前凍結）と共通部品の CSS |
 | `src/renderer/src/App.tsx`, `index.html`, `main.tsx` | ルート表・テーマ・CSP |
 | `src/renderer/src/views/ndef/NdefRecordsEditor.tsx` の props | `NdefRecordsEditorProps`（実装は renderer-ndef） |
+| 2026-11-22 の追加（コマンドのレビュー・NTAG203） | `src/shared/tags.ts`: `TagKind` に `NTAG203`（家族 `NTAG203`）・`isType2`・`isNtag203`・`type2Layout`（`isNtag` と `ntagPages` は NTAG21x だけのまま）。`src/main/nfc/contract.ts`: `NfcServiceDeps.refusedPasswords?`（断られたパスワードの記録を画面とコマンドで共有）・`NfcService.forgetRefusedPasswords(uid)`。`src/shared/types.ts`: `TagImage.ntag.auth?`・`WriteResult.ntagAuth?`（その操作の PWD_AUTH の答え）。`src/shared/api.ts`: `forgetRefusedPasswords` |
+| `src/shared/cli.ts` | コマンドの公開の約束（D17〜D20）: `CLI_RESULT_FORMAT`・`CLI_RESULT_VERSION`・`CliCode`・`EXIT_CODES`（`satisfies Record<CliCode, number>`。リリースした後は凍結）・`wroteOf` / `writeCodeOf`・`CLI_MESSAGES`・`CliResult`・`CliProgressEvent`・`CLI_REASONS` |
+| `src/main/cli/types.ts`, `src/main/cli/commands/index.ts` | `CliRequest`・`CliContext`・`CommandModule`・`executeCliRequest`・`buildLocalContext` / `buildGuiContext`・コマンドの表 |
+| `src/main/services/reader-owner.ts` | 持ち主のパイプの規約（`hello`・`run`・`cancel`、答えは NDJSON の `progress` と最後の `result`、1 MB の上限） |
+| `src/main/issue/once-types.ts`, `src/shared/issue/{types,index}.ts` | `issueOnce` と `.nfcissue` のテンプレート（`docs/ISSUE-TEMPLATE-FORMAT.md`） |
+| `src/shared/tag/risk.ts`, `src/shared/tag/redact.ts`, `src/shared/ndef/writePlan.ts` | 書き込みの危険の区分（保護単位・取り消せない変更）・ダンプの秘密を伏せる・NDEF の書き込み計画（画面とコマンドで共有） |
 
 ### 3.1 意味の約束
 
@@ -76,7 +89,18 @@ renderer (React 19 + zustand)  ──window.nfcBridge (Envelope)──▶  prelo
 - NTAG の NDEF データ領域の大きさは **CC の申告値**（213: 144 / 215: 496 / 216: 872 バイト）。ユーザーメモリ（144 / 504 / 888）より小さい場合がある。
 - 読めなかった単位は 0 埋め + `unitStatus` = `denied` / `unread`。鍵・パスワードで読めない（denied）だけなら、読み取り全体は失敗させない。**途中でタグが離れた・応答しなくなったときは、全体を `CARD_REMOVED`（または `CARD_UNRESPONSIVE`）で失敗にする**（`error` の単位を含む「成功」を返さない。2026-11-12 監査 CARD-4）。readTag の拒否コード: `NO_READER`・`NO_CARD`・`UNSUPPORTED_TAG`・`CARD_REMOVED`・`BUSY`・`READER_IN_USE`・`CARD_UNRESPONSIVE`・`ACCESS_DENIED`（storage リーダーで CC まで読み取り保護された NTAG など、識別できない保護タグ）・`READ_FAILED`。成功した読み取りは、使用中のリーダーの `card` を更新する。
 - `ReaderStatus.card` は**使用中のリーダー（`activeReader`）のタグだけ**。選んだリーダーが未接続なら黙って他へ切り替えず `activeReason='selected-missing'`。`cardState='unsupported'` でも `card` が null のことがある（PC/SC がタグを拒否した場合）。Windows で `SCARD_E_NO_SERVICE` / `SERVICE_STOPPED` のときは「リーダー未接続」として `service='no-readers'` を返し、`serviceMessage` に rv 名を残す。`'unavailable'` はライブラリ不在や Linux / macOS の pcscd 不在。
-- `setManualKind` はいま置いてあるタグだけに効く（置いていなければ次に置いたタグ）。そのタグが離れたら解除する。
+- `setManualKind` はいま置いてあるタグだけに効く（置いていなければ次に置いたタグ）。そのタグが離れたら解除する。 IC カード（ISO/IEC 14443-4 の ATR）には当てない（識別は手の指定より先に IC カードを判定する。2026-11-22 のレビュー: 手の指定で IC カードに `FF B0` を送っていた）。コマンドは識別できなかったタグにだけ当て、終わったら解除する。種類が手の推測のタグに、コマンドは書かない（`manual-kind`）。
+- **raw session（D16、2026-11-22、Sony PaSoRi 4.0）**: `ReaderInfo.rawSession` のリーダーでは、ふだんの方式（`ResolvedDriver`）は storage のまま、運用者の明示の操作（NTAG のパスワードを入れた読み取り・書き込み、`ReadOptions.details`）だけが `connect(reader, { rawSession: true })` でセッションを開く。識別・自動読み取り・パスワード無しの書き込み・一括発行の通常の書き込みは開かない。セッションの接続は storage の擬似 APDU を通さない（`69 85`）ので、`ReaderIo` は UID を READ 00 から、読み書きを生の READ / WRITE で行う。WRITE の ACK と NAK はリーダーがどちらも `63 00` で返すので、直後の READ が通るか（タグが活性のまま＝ACK）で判定する。NAK の後は選び直し（Switch Protocol）、同じ接続の中で成功した PWD_AUTH だけを送り直す（誤ったパスワードは送り直さない＝AUTHLIM）。バックエンドはセッション中と、End の後に PRESENT が 0.8 秒続くまで（戻らなければ 2.5 秒で card-removed）、そのリーダーを前の在否・ATR のまま見せ、card-removed / card-inserted を出さない。戻ったら card-changed を 1 回出す（同じ種類の NTAG は ATR が同じなので、置き替えを UID で確かめる。自分のセッションの直後のこの確かめは、service が静かに行う＝`rawSessionEndedAt`）。End は必ず送る（disconnect・stop・起動時と固まったときの回復。回復の End はリーダーごとに最大 3 回、DIRECT の一時的な失敗は最大 20 回まで試し直す）。escape そのものを断ったリーダーは、そのコンテキストの間 `rawSession` を外す（共有の接続での番人は名前で残す）。共有の接続でセッションの開始・終了・Switch Protocol を送らない（上級者の APDU 送信でも断る）。
+- **raw session の中の約束（D16）**: 選び直しの後は READ 00 で同じタグ（UID）かを確かめてから、成功したパスワードだけを送り直す。READ・GET_VERSION・READ_SIG の失敗は選び直して 1 回だけ送り直す（PWD_AUTH・READ_CNT は送り直さない）。WRITE の `63 00` は直後の READ が通れば ACK、`64 01`（無応答）は READ が通るとき 1 回だけ送り直し、それでも `64 01` なら WRITE_FAILED。PWD のページへの WRITE は、送る前に覚えたパスワードを忘れる。
+- **断られたパスワード（D16、AUTHLIM）**: service は「この UID にこのパスワードは断られた」を、メモリだけに起動ごとの鍵の HMAC で持ち（パスワードそのものは持たない・ログに出さない＝I4）、同じタグに同じパスワードを送らない（`NtagOpOptions.skipAuth`）。タグが離れるかアプリを起動し直すまで。PWD のページを書いたら、古いパスワードを断られた扱いにする。
+- **Sony PaSoRi 4.0 の storage の拒否（D16）**: 保護ページは `6A 82` で、その接続の間タグが IDLE になる。`ReaderIo` は `6A 82` を拒否と読み、拒否の後の在否の確認はしない。読み取りの最後に新しい接続で UID と CC を読んで在否を確かめ、書き込みの照合は新しい接続で読む。
+- **Sony PaSoRi 4.0 の FeliCa のサービス（2026-11-22）**: storage の `FF B0` / `FF D6` は、リーダーが選んでいる FeliCa のサービスで送られる。選んだサービスはリーダーの中に残り、接続やほかのアプリをまたぐ。リーダーは最初は読み取り専用のサービスなので、`FF D6` は断られる（状態フラグ `xx A6` + `63 8A`）。`felica.ts` は、`A6` で断られたときだけ `SELECT FILE`（`FF A4 00 01 02 <サービスコード LE>`）で読みは 0x000B・書きは 0x0009 を選び、1 回だけやり直す。PaSoRi 4.0 では FeliCa の書き込みのたびに、終わりに 0x000B へ戻す（途中でタグが離れて戻せなかったときも、次の書き込みで戻る）。FeliCa の書き込みの断りは、どのリーダーでも `WRITE_FAILED` にする。
+- **コマンド（D17〜D20、2026-11-22。正は `docs/CLI.md`）**:
+  - 入口は同じ exe の `--cli --`（`--` は必須。後ろの文字列を Chromium が引数として読まない）。窓・IPC・単一インスタンスの鍵を作らない。stdout には JSON の値が 1 つ（前に空行が付くことがある）、標準入力は `fs.readFileSync(0)`、書き終えてから `app.exit(code)`。portable の exe からは断る。
+  - リーダーを使うコマンドは、PC 全体で 1 つの名前付きパイプ（`reader-owner.ts`）で持ち主を決める。画面のアプリが起動していれば画面に任せ（`via: gui`）、画面の service・発行エンジン・台帳で実行する。コマンドが待っている間に画面が起動したら、まだ書いていなければ画面に任せ直す（`gui-handover`）。2 つのプロセスが同じリーダーへ同時に APDU を送らない。
+  - service は番兵の名前（`CLI_PENDING_READER`）で作り、リーダーを決めるまで識別の APDU を 0 にする。非接触でない機器は、名前で指定されても断る（I6）。
+  - 保護単位は上級者モード＋`--allow-protected`＋`--expect-uid`、取り消せない変更（`classifyWriteRisk`）はさらに `--allow-irreversible`。UID・block 0 とロック済みの単位は旗があっても断る。NTAG のパスワードは `--request` の `secrets` だけで受け、断られたパスワードは `refused-passwords.json`（HMAC。鍵は safeStorage）でプロセスをまたいで再送しない。
+  - 終了コード: 0 = 済んだ、20〜23 = 書きかけ（タグを確かめる）、それ以外 = 何も書いていない（`EXIT_CODES`）。表と JSON の形（`version: 1`）は、リリースした後は足すだけにする。
 - バックエンドのイベント（`backend.ts`）: `card-changed`（ポーリングの間にタグが差し替わった疑い。`dwEventState` の上位 16 ビットの回数か ATR の変化。service が UID で確かめ、同じなら何もしない）と、service イベントの `noReaders?`（後方互換で追加）。
 - IPC は main で例外を Envelope に変換（`toErrorPayload`）。renderer は `AppError` を受け、`toastError` で出す。
 - 発行中（issue 実行中）は UI からの単発の読み書きと `clearIssueLog` を `BUSY` で拒否する（画面は押す前に disabled にして理由を出す）。上級者モードでない `allowProtected` の書き込みと APDU は、ipc が `ADVANCED_REQUIRED` で拒否する。

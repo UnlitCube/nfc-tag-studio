@@ -39,6 +39,14 @@ export interface ReaderInfo {
   atr: string | null;
   /** True for the built-in virtual reader (simulator). */
   virtual: boolean;
+  /**
+   * D16: the reader can open a raw session on its escape channel (PC/SC part 3
+   * transparent session over SCardControl), so raw NFC-A commands - NTAG password
+   * authentication, GET_VERSION, READ_SIG, READ_CNT - work although ordinary reads
+   * and writes keep the storage transport. Sony PaSoRi 4.0 on Windows (measured
+   * 2026-11-22). Absent = false.
+   */
+  rawSession?: boolean;
 }
 
 export type KindSource = 'version' | 'cc' | 'atr' | 'manual' | 'simulator';
@@ -54,6 +62,12 @@ export interface CardInfo {
   version: string | null;
   /** Raw NFC-A commands usable with this reader/driver. */
   rawCommands: boolean;
+  /**
+   * D16: raw NFC-A commands are usable for this tag through a raw session (the
+   * reader's ReaderInfo.rawSession and an NFC Forum Type 2 ATR), only for the
+   * operations that ask for them (a password, or ReadOptions.details). Absent = false.
+   */
+  rawSession?: boolean;
   driver: ResolvedDriver;
   detectedAt: number;
 }
@@ -118,6 +132,12 @@ export interface ReaderStatus {
    * (D11, R-UX-1). Always set by main; optional only so older fixtures compile.
    */
   activeDriver?: ResolvedDriver | null;
+  /**
+   * D16: the active reader can open a raw session (ReaderInfo.rawSession): with a
+   * storage `activeDriver`, an NTAG password and the model / counter / signature
+   * still work (they open a raw session). Known with no tag on it. Absent = false.
+   */
+  activeRawSession?: boolean;
   driverMode: ReaderDriverMode;
   /**
    * The identified tag on the ACTIVE reader only (never a tag on another reader).
@@ -159,7 +179,18 @@ export interface NtagExtras {
   counter: number | null;
   /** 32-byte originality signature hex (READ_SIG), display only. */
   signature: string | null;
+  /**
+   * What the tag answered to the PWD_AUTH this read sent (2026-11-22, CLI review):
+   * 'accepted' (it answered with its PACK) / 'rejected' (no PACK: a wrong password, or
+   * an answer that was lost - counted as refused, the safe side for AUTHLIM) / null (a
+   * password was given but none was sent: this tag refused it before, or it is not
+   * 4 bytes of hex). Absent when the read was given no password. Never the password.
+   */
+  auth?: NtagAuthAnswer | null;
 }
+
+/** The tag's answer to a PWD_AUTH (TagImage.ntag.auth, WriteResult.ntagAuth). */
+export type NtagAuthAnswer = 'accepted' | 'rejected';
 
 export interface MifareSectorAccess {
   sector: number;
@@ -207,6 +238,13 @@ export interface ReadOptions {
   ntagPassword?: string;
   /** MIFARE: key ids (from the key store) to try for each sector, in order. */
   mifareKeyIds?: string[];
+  /**
+   * D16: NTAG - also read the model (GET_VERSION), the NFC counter and the
+   * originality signature. Raw drivers always read them; a reader with
+   * ReaderInfo.rawSession opens a raw session for this read only (never the
+   * automatic read: one session per explicit operator action).
+   */
+  details?: boolean;
 }
 
 export interface UnitWrite {
@@ -255,6 +293,12 @@ export interface WriteResult {
    */
   aborted: ErrorCode | null;
   notAttempted: number[];
+  /**
+   * NTAG with WriteRequest.ntagPassword: what the tag answered to the PWD_AUTH this
+   * write sent ('accepted' / 'rejected'), null when none was sent (refused before,
+   * not 4 bytes of hex). Absent without a password. Same meaning as TagImage.ntag.auth.
+   */
+  ntagAuth?: NtagAuthAnswer | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,8 +471,9 @@ export type ErrorCode =
   | 'ADVANCED_REQUIRED'
   /**
    * This reader cannot send password authentication (storage-only readers such
-   * as Sony PaSoRi: no raw NFC-A commands). A password was given but could not be
-   * used - never skip it silently (2026-11-12 review R-UX-1).
+   * as Sony PaSoRi 3.0: no raw NFC-A commands and no raw session - a PaSoRi 4.0
+   * authenticates through a raw session, D16). A password was given but could not
+   * be used - never skip it silently (2026-11-12 review R-UX-1).
    */
   | 'READER_NO_AUTH'
   /** A write touched the UID / manufacturer block (never writable, I1/I2). */

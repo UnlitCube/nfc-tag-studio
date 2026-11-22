@@ -21,10 +21,11 @@
    - `npm run docs:check` と `npm run site:build`
    - 画面を変えたら `npm run shots` でキャプチャを撮り直す
    - `npm run dist:win` のあと `npm run smoke:packaged`（パッケージ版が起動するか）
+   - 続けて `npm run smoke:cli-packaged`（パッケージ版のコマンド `--cli --`。stdout・標準入力・終了コード・同梱の `nfcts.cmd`。release.yml も同じものを流し、zip の根に ASCII・CRLF の `nfcts.cmd` があることを見る）
 4. **コミットして master に push** し、`ci.yml` が緑なのを確かめます。
 5. **手動で `release.yml` を 1 回流す**（作る物や名前を変えたときは必ず）: Actions → release → Run workflow（master）。Release は作らず、検査・E2E・パッケージ・照合までを通します。
 6. **タグを push する**: `git tag v<X.Y.Z>` → `git push origin v<X.Y.Z>`。`release.yml` が Release（0.x はプレリリース）を作り、`SHA256SUMS.txt` を添えます。公開済みなら Pages も作り直します。
-7. **確かめる**: Release の添付が 3 つ（portable の exe・zip・SHA256SUMS.txt）あること、本文が CHANGELOG の節であること。
+7. **確かめる**: Release の添付が 3 つ（portable の exe・zip・SHA256SUMS.txt）あること、本文が CHANGELOG の節であること。 コマンド（`docs/CLI.md`）は zip 版だけで使える（portable は断る）。
 
 実行の時間（2026-11-13 の実測）: `ci.yml` は約 1 分（Linux）。`release.yml` は gate 約 1 分 + Windows 約 7 分（E2E・パッケージ・起動の確認）+ release 約 0.5 分。Private の間は Windows を 2 倍で数えるので、1 回 約 16 分ぶん。Public では標準のランナーは無料。
 

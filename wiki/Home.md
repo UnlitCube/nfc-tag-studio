@@ -1,6 +1,6 @@
 # NFC Tag Studio の使い方
 
-NFC Tag Studio は、自組織で管理する NFC タグ（NTAG213/215/216・MIFARE Classic 1K/4K・FeliCa Lite-S）を、読み取り・編集・書き込み・バックアップ・一括発行する Windows のデスクトップアプリです。無料で、MIT ライセンスのオープンソースです。
+NFC Tag Studio は、自組織で管理する NFC タグ（NTAG213/215/216・NTAG203・MIFARE Classic 1K/4K・FeliCa Lite-S）を、読み取り・編集・書き込み・バックアップ・一括発行する Windows のデスクトップアプリです。無料で、MIT ライセンスのオープンソースです。
 
 ![読み取りの画面。リーダーの上のタグと、開いている文書の 2 つの欄](https://raw.githubusercontent.com/UnlitCube/nfc-tag-studio/master/docs/images/ja/home.png)
 

@@ -4,8 +4,9 @@ import { type TagKind, specFor, imageSize } from '../tags';
 import type { TagImage, UnitStatus } from '../types';
 import { extractUid } from './_util';
 
-/** Raw image byte-size -> kind (NTAG213 180 / 215 540 / 216 924, MIFARE 1K 1024 / 4K 4096). */
+/** Raw image byte-size -> kind (NTAG203 168 / NTAG213 180 / 215 540 / 216 924, MIFARE 1K 1024 / 4K 4096). */
 const BIN_SIZES: Record<number, TagKind> = {
+  168: 'NTAG203',
   180: 'NTAG213',
   540: 'NTAG215',
   924: 'NTAG216',
@@ -23,7 +24,7 @@ export function exportBin(img: TagImage): Uint8Array {
   return new Uint8Array(img.data);
 }
 
-/** Raw image -> TagImage. Kind from size (180/540/924/1024/4096) unless kindHint given; uid from the header. */
+/** Raw image -> TagImage. Kind from size (168/180/540/924/1024/4096) unless kindHint given; uid from the header. */
 export function importBin(bytes: Uint8Array, kindHint?: TagKind): TagImage {
   const kind = kindHint ?? BIN_SIZES[bytes.length];
   if (!kind) throw new Error(`サイズ ${bytes.length} バイトからタグ種類を判定できません`);

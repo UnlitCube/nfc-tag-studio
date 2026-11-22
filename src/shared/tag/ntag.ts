@@ -1,10 +1,14 @@
 // NTAG21x configuration, lock state and password/counter write builders.
 // Bit layouts follow the NXP NTAG213/215/216 data sheet (CFG0 / CFG1, static +
 // dynamic lock bytes). See docs/research/ntag-mifare.md.
+// The lock-state decoder and the "lock the user area" builder also take the NTAG203
+// (the older NFC Forum Type 2 tag: static lock on page 2 like NTAG21x, dynamic lock
+// on page 40, no CFG / PWD - see NTAG203_DYN_PAGE_BITS). The config / password /
+// NFC-counter builders are NTAG21x only (ntagPages throws for the NTAG203).
 // Pure TypeScript: no Node, no DOM.
 
 import { hexToBytes } from '../hex';
-import { type TagKind, ntagPages } from '../tags';
+import { type TagKind, isNtag203, ntagPages, type2Layout } from '../tags';
 import type { UnitWrite } from '../types';
 
 export interface NtagConfig {
@@ -94,7 +98,7 @@ export function buildNtagConfigWrites(kind: TagKind, data: Uint8Array, cfg: Ntag
 }
 
 export interface NtagLockState {
-  /** Pages locked by static or dynamic lock bits. */
+  /** Pages locked by static or dynamic lock bits (NTAG203: page 41, the counter, too). */
   lockedPages: number[];
   /** CC page locked. */
   ccLocked: boolean;
@@ -102,22 +106,65 @@ export interface NtagLockState {
   blockLocked: boolean;
 }
 
+/**
+ * NTAG203 dynamic lock bytes = page 40 (0x28) bytes 0-1 (bytes 2-3 are not used).
+ * Source: NXP "NTAG203 NFC Forum Type 2 Tag compliant IC with 144 bytes user memory",
+ * product data sheet Rev. 3.0 (17 October 2011), section 8.5.2 "Lock bytes", Figure 7
+ * (titled "Lock bytes 3 and 4"; Table 6 calls them lock bytes 2 and 3):
+ *   byte 0: bit 1 L 16-19, bit 2 L 20-23, bit 3 L 24-27, bit 5 L 28-31, bit 6 L 32-35,
+ *           bit 7 L 36-39; bit 0 = block-locking of bits 1-3, bit 4 = block-locking of
+ *           bits 5-7.
+ *   byte 1: bit 4 locks the counter (page 41), bit 0 = block-locking of that bit;
+ *           bits 1-3 and 5-7 are RFU.
+ * 4 pages per bit - the factory Lock Control TLV 01 03 A0 10 44 says the same (16 lock
+ * bits, 16 bytes each). Lock bits take effect at the next REQA / WUPA. Not checked on
+ * a tag with lock bits set (2026-11-22: only an unlocked NTAG203 was read).
+ */
+const NTAG203_DYN_PAGE_BITS: readonly (readonly [bit: number, firstPage: number])[] = [
+  [1, 16],
+  [2, 20],
+  [3, 24],
+  [5, 28],
+  [6, 32],
+  [7, 36],
+];
+/** NTAG203 page 40 byte 0 bits 0 and 4: block-locking of the page-lock bits. */
+const NTAG203_DYN_BL0 = 0x11;
+/** NTAG203 page 40 byte 1 bit 4: locks the counter page (41). */
+const NTAG203_DYN_COUNTER_LOCK = 0x10;
+/** NTAG203 page 40 byte 1 bit 0: block-locking of the counter lock bit. */
+const NTAG203_DYN_BL1 = 0x01;
+
+/** Lock state of an NFC Forum Type 2 image (NTAG21x or NTAG203; throws for MIFARE / FeliCa). */
 export function readNtagLockState(kind: TagKind, data: Uint8Array): NtagLockState {
-  const p = ntagPages(kind);
-  const l0 = data[2 * 4 + 2]; // static lock byte 0
-  const l1 = data[2 * 4 + 3]; // static lock byte 1
+  const layout = type2Layout(kind);
+  const s = layout.staticLockPage * 4;
+  const l0 = data[s + 2]; // static lock byte 0
+  const l1 = data[s + 3]; // static lock byte 1
   const locked = new Set<number>();
+  // Static lock bytes: the same bits on NTAG21x and NTAG203 (NTAG203 data sheet Fig 6).
   const ccLocked = (l0 & 0x08) !== 0;
   if (ccLocked) locked.add(3);
   for (let bit = 4; bit <= 7; bit++) if (l0 & (1 << bit)) locked.add(bit); // pages 4-7
   for (let bit = 0; bit <= 7; bit++) if (l1 & (1 << bit)) locked.add(8 + bit); // pages 8-15
   let blockLocked = (l0 & 0x07) !== 0; // static block-locking bits (LOCK0 bit 0-2)
 
-  // Dynamic lock bytes: bytes 0-2 of the dynamic-lock page carry the page-lock and
+  const dynOff = layout.dynLockPage * 4;
+  if (isNtag203(kind)) {
+    const d0 = data[dynOff];
+    const d1 = data[dynOff + 1];
+    for (const [bit, first] of NTAG203_DYN_PAGE_BITS) {
+      if (d0 & (1 << bit)) for (let pg = first; pg < first + 4 && pg <= layout.userLast; pg++) locked.add(pg);
+    }
+    if ((d1 & NTAG203_DYN_COUNTER_LOCK) !== 0 && layout.counterPage !== null) locked.add(layout.counterPage);
+    if ((d0 & NTAG203_DYN_BL0) !== 0 || (d1 & NTAG203_DYN_BL1) !== 0) blockLocked = true;
+    return { lockedPages: Array.from(locked).sort((a, b) => a - b), ccLocked, blockLocked };
+  }
+
+  // NTAG21x dynamic lock bytes: bytes 0-2 of the dynamic-lock page carry the page-lock and
   // block-locking (BL) bits. Byte 3 is NOT a lock byte - it reads back as a fixed
   // constant (0xBD on NTAG213), so it must never be tested for lock bits.
   // (Verified 2026-11-12 on real NTAG213 hardware; see CLAUDE.md.)
-  const dynOff = p.dynLock * 4;
   const dyn = [data[dynOff], data[dynOff + 1], data[dynOff + 2]];
   if (kind === 'NTAG213') {
     // Granularity 2 pages per bit (verified: byte0 bit0 locks pages 0x10-0x11):
@@ -147,7 +194,7 @@ export function readNtagLockState(kind: TagKind, data: Uint8Array): NtagLockStat
       for (let bit = 0; bit < 8; bit++) {
         if (dyn[byteIdx] & (1 << bit)) {
           const first = 16 + (byteIdx * 8 + bit) * gran;
-          for (let pg = first; pg < first + gran && pg <= p.userLast; pg++) locked.add(pg);
+          for (let pg = first; pg < first + gran && pg <= layout.userLast; pg++) locked.add(pg);
         }
       }
     }
@@ -207,13 +254,28 @@ export function buildNtagCounterWrites(kind: TagKind, data: Uint8Array, enabled:
   return [{ unit: p.cfg1, data: c1 }];
 }
 
-/** IRREVERSIBLE: set static + dynamic lock bits so the user area becomes read-only forever. */
+/**
+ * IRREVERSIBLE: set static + dynamic lock bits so the user area becomes read-only forever.
+ * NTAG203: page 40 byte 0 = FF (every page-lock bit of pages 16-39 and their two
+ * block-locking bits, NTAG203_DYN_PAGE_BITS); byte 1 (the counter lock and its
+ * block-locking bit) and bytes 2-3 (not used) are kept as they are - the counter is
+ * not part of the user area.
+ */
 export function buildNtagLockUserAreaWrites(kind: TagKind, data: Uint8Array): UnitWrite[] {
-  const p = ntagPages(kind);
   // Static lock page (page 2): keep BCC1 + internal (bytes 0,1), set both lock bytes.
   const page2 = data.slice(2 * 4, 2 * 4 + 4);
   page2[2] = 0xff;
   page2[3] = 0xff;
+  if (isNtag203(kind)) {
+    const dynPage = type2Layout(kind).dynLockPage;
+    const dyn203 = cfgBytes(data, dynPage);
+    dyn203[0] = 0xff;
+    return [
+      { unit: 2, data: page2 },
+      { unit: dynPage, data: dyn203 },
+    ];
+  }
+  const p = ntagPages(kind);
   // Dynamic lock page: set lock bytes 0-2, keep byte 3 (BL / RFUI).
   const dyn = cfgBytes(data, p.dynLock);
   dyn[0] = 0xff;

@@ -12,13 +12,22 @@
 // - A MIFARE trailer whose key A is still all-zero (a real card never returns
 //   key A; it reads back as 00) is not written (KEY_A_UNKNOWN): writing it would
 //   silently change the sector's key A to 000000000000.
+//
+// 2026-11-22 NTAG203: the NFC Forum Type 2 rules (page 2 = UID check byte + static
+// lock, CC OTP, dynamic lock, lock bits from the image) apply to every Type 2 kind
+// (isType2); CFG / PWD / PACK only to NTAG21x (type2Layout().config). NTAG203 page 41
+// is a 16-bit one-way counter (data sheet Rev. 3.0 section 8.6): the first write to a
+// zero counter sets its start value, every later write ADDS (1-15, after an RF reset)
+// and anything larger is refused. So only a counter that was read and is still zero
+// can be written as edited (COUNTER, danger: irreversible); a started or unread
+// counter is not written (forbiddenUnits + COUNTER).
 
 import {
   type TagKind,
-  isNtag,
+  isType2,
   isMifare,
   isFelica,
-  ntagPages,
+  type2Layout,
   mifareIsTrailer,
   mifareSectorCount,
   mifareSectorFirstBlock,
@@ -49,7 +58,12 @@ export type PlanWarningCode =
   /** MIFARE trailer with key A = 00..00 (unknown, read back as 00): not written. */
   | 'KEY_A_UNKNOWN'
   /** FeliCa Lite-S MC (memory configuration) block. danger when it sets a protection bit. */
-  | 'FELICA_MC';
+  | 'FELICA_MC'
+  /**
+   * NTAG203 page 41, the 16-bit one-way counter. Written (danger: the start value can
+   * never be undone) only while it reads 00 00; otherwise not written (forbiddenUnits).
+   */
+  | 'COUNTER';
 
 export interface PlanWarning {
   unit: number | null;
@@ -85,28 +99,41 @@ const MSG: Record<PlanWarningCode, string> = {
   KEY_A_UNKNOWN:
     '鍵 A が分からない（タグからは 00 として読める）ため、このまま書くと鍵 A が 000000000000 に変わります。この変更は書き込みません。',
   FELICA_MC: 'MC（メモリ構成）を書き換えます。書き込み保護は一度立てると元に戻せません。',
+  COUNTER: 'カウンタ（片方向）に初期値を書きます。一度書くと 0 に戻せず、その後は増やすことしかできません。',
 };
 
 const OTP_CLEAR_MSG = 'OTP ビットは 1 に固定され、0 に戻せません。';
 
+/** NTAG203 counter already started (or not read): a write would be ADDED, not set. */
+const COUNTER_STARTED_MSG =
+  'カウンタ（片方向）は、値が 0 でないと書いた値が足されます（増やすことしかできません）。この変更は書き込みません。';
+
 function severityForCode(code: PlanWarningCode): 'info' | 'warn' | 'danger' {
-  return code === 'LOCK_IRREVERSIBLE' || code === 'ACCESS_BITS_INVALID' || code === 'KEY_A_UNKNOWN' ? 'danger' : 'warn';
+  return code === 'LOCK_IRREVERSIBLE' || code === 'ACCESS_BITS_INVALID' || code === 'KEY_A_UNKNOWN' || code === 'COUNTER' ? 'danger' : 'warn';
 }
 
-/** NTAG OTP units whose bits can only be set (page 2 static lock, page 3 CC, dynamic lock). */
-function isNtagOtpUnit(kind: TagKind, unit: number): boolean {
-  const p = ntagPages(kind);
-  return unit === 2 || unit === 3 || unit === p.dynLock;
+/** Type 2 OTP units whose bits can only be set (page 2 static lock, page 3 CC, dynamic lock). */
+function isType2OtpUnit(kind: TagKind, unit: number): boolean {
+  const l = type2Layout(kind);
+  return unit === l.staticLockPage || unit === l.ccPage || unit === l.dynLockPage;
+}
+
+/** NTAG203 counter page (41); false for every other kind and unit. */
+function isCounterUnit(kind: TagKind, unit: number): boolean {
+  return isType2(kind) && type2Layout(kind).counterPage === unit;
 }
 
 function protectedCode(kind: TagKind, unit: number): PlanWarningCode {
   if (isFelica(kind)) return 'FELICA_MC';
   if (isMifare(kind)) return 'TRAILER';
-  const p = ntagPages(kind);
-  if (unit === 2 || unit === p.dynLock) return 'LOCK_IRREVERSIBLE';
-  if (unit === 3) return 'CC_OTP';
-  if (unit === p.cfg0 || unit === p.cfg1) return 'CONFIG';
-  if (unit === p.pwd || unit === p.pack) return 'PASSWORD';
+  const l = type2Layout(kind);
+  if (unit === l.staticLockPage || unit === l.dynLockPage) return 'LOCK_IRREVERSIBLE';
+  if (unit === l.ccPage) return 'CC_OTP';
+  if (unit === l.counterPage) return 'COUNTER';
+  if (l.config) {
+    if (unit === l.config.cfg0 || unit === l.config.cfg1) return 'CONFIG';
+    if (unit === l.config.pwd || unit === l.config.pack) return 'PASSWORD';
+  }
   return 'CONFIG';
 }
 
@@ -147,17 +174,20 @@ function felicaMcProtects(base: Uint8Array, edit: Uint8Array): boolean {
 }
 
 /**
- * For NTAG: lock pages (static lock page 2, dynamic lock) after every other unit,
- * so data is written before the bits that lock it; then the password/config
- * group last in PWD, PACK, CFG1, CFG0 order (DESIGN §3.1).
+ * For Type 2 tags: lock pages (static lock page 2, dynamic lock) after every other
+ * unit, so data is written before the bits that lock it (the NTAG203 counter, which
+ * a dynamic lock bit can lock, goes right before them); then, on NTAG21x, the
+ * password/config group last in PWD, PACK, CFG1, CFG0 order (DESIGN §3.1).
  */
-function reorderNtagGroup(kind: TagKind, writes: UnitWrite[]): UnitWrite[] {
-  const p = ntagPages(kind);
-  const locks = [2, p.dynLock];
-  const group = [p.pwd, p.pack, p.cfg1, p.cfg0];
-  const rest = writes.filter((w) => !group.includes(w.unit) && !locks.includes(w.unit));
+function reorderType2Group(kind: TagKind, writes: UnitWrite[]): UnitWrite[] {
+  const l = type2Layout(kind);
+  const counter = l.counterPage === null ? [] : [l.counterPage];
+  const locks = [l.staticLockPage, l.dynLockPage];
+  const group = l.config ? [l.config.pwd, l.config.pack, l.config.cfg1, l.config.cfg0] : [];
+  const tail = [...counter, ...locks, ...group];
+  const rest = writes.filter((w) => !tail.includes(w.unit));
   const pick = (us: number[]) => us.map((u) => writes.find((w) => w.unit === u)).filter((w): w is UnitWrite => Boolean(w));
-  return [...rest, ...pick(locks), ...pick(group)];
+  return [...rest, ...pick(tail)];
 }
 
 /**
@@ -170,13 +200,15 @@ function reorderNtagGroup(kind: TagKind, writes: UnitWrite[]): UnitWrite[] {
 export function lockedUnitsOf(kind: TagKind, img: TagImage): number[] {
   const out = new Set<number>();
   const ok = (u: number) => img.unitStatus[u] === 'ok';
-  if (isNtag(kind)) {
-    const p = ntagPages(kind);
-    if (ok(2) || ok(p.dynLock)) {
+  if (isType2(kind)) {
+    const l = type2Layout(kind);
+    const sl = l.staticLockPage;
+    const dl = l.dynLockPage;
+    if (ok(sl) || ok(dl)) {
       // Judge only from readable lock bytes (an unread page is zero-filled anyway).
       const data = new Uint8Array(img.data);
-      if (!ok(2)) data.fill(0, 2 * 4 + 2, 2 * 4 + 4);
-      if (!ok(p.dynLock)) data.fill(0, p.dynLock * 4, p.dynLock * 4 + 3);
+      if (!ok(sl)) data.fill(0, sl * 4 + 2, sl * 4 + 4);
+      if (!ok(dl)) data.fill(0, dl * 4, dl * 4 + 3);
       for (const u of readNtagLockState(kind, data).lockedPages) out.add(u);
     }
   } else if (isFelica(kind)) {
@@ -218,6 +250,9 @@ export function lockedUnitsOf(kind: TagKind, img: TagImage): number[] {
  * - NTAG lock bytes / CC are OTP (bits only set): warn when an edit tries to clear a bit
  * - NTAG page 2: bytes 0-1 (UID check byte) always from base, lock bytes base|edit;
  *   a page 2 edit that leaves nothing to write is not written (forbiddenUnits)
+ *   (NTAG = every Type 2 kind, NTAG21x and NTAG203, in the three rules above)
+ * - NTAG203 counter (page 41): protected (COUNTER, danger) while it reads 00 00; started
+ *   or not read -> never written (forbiddenUnits + COUNTER)
  */
 export function planWrites(
   kind: TagKind,
@@ -246,7 +281,7 @@ export function planWrites(
     // lock bytes are written as base|edit (R-UX-8). When nothing the tag would
     // accept is left, the unit is not written at all and says why.
     let ntagLockClear = false;
-    if (isNtag(kind) && unit === 2) {
+    if (isType2(kind) && unit === 2) {
       ntagLockClear = clearsBit(baseUnit.subarray(2, 4), rawEdit.subarray(2, 4));
       if (rawEdit[0] !== baseUnit[0] || rawEdit[1] !== baseUnit[1]) {
         warnings.push({ unit, code: 'UID_READONLY', severity: 'warn', message: MSG.UID_READONLY });
@@ -265,6 +300,14 @@ export function planWrites(
       continue;
     }
 
+    // NTAG203 counter (page 41, bytes 0-1): a write sets it only while it is zero; once
+    // started a write is added to it. Not read = its state is unknown: not written either.
+    if (isCounterUnit(kind, unit) && (base.unitStatus[unit] !== 'ok' || baseUnit[0] !== 0 || baseUnit[1] !== 0)) {
+      forbiddenUnits.push(unit);
+      warnings.push({ unit, code: 'COUNTER', severity: 'warn', message: COUNTER_STARTED_MSG });
+      continue;
+    }
+
     const mifareTrailer = isMifare(kind) && mifareIsTrailer(unit);
     if (mifareTrailer && parseAccessBits(editUnit) === null) {
       forbiddenUnits.push(unit);
@@ -279,7 +322,7 @@ export function planWrites(
         continue;
       }
       protectedUnits.push(unit);
-      const otpClear = isNtag(kind) && isNtagOtpUnit(kind, unit) && (unit === 2 ? ntagLockClear : clearsBit(baseUnit, editUnit));
+      const otpClear = isType2(kind) && isType2OtpUnit(kind, unit) && (unit === 2 ? ntagLockClear : clearsBit(baseUnit, editUnit));
       if (opts.includeProtected || otpClear) {
         const code: PlanWarningCode = otpClear
           ? unit === 3
@@ -312,6 +355,6 @@ export function planWrites(
   }
 
   writes.sort((a, b) => a.unit - b.unit);
-  const ordered = isNtag(kind) ? reorderNtagGroup(kind, writes) : writes;
+  const ordered = isType2(kind) ? reorderType2Group(kind, writes) : writes;
   return { writes: ordered, protectedUnits, forbiddenUnits, warnings };
 }

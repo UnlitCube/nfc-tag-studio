@@ -9,6 +9,7 @@
 //   opaque tokens for files it opened/saved.
 
 import type { TagKind } from './tags';
+import type { CliCode, CliCommandName, Wrote } from './cli';
 import type {
   AppErrorPayload,
   AppSettings,
@@ -54,6 +55,27 @@ export interface AppInfo {
   node: string;
 }
 
+/**
+ * A command (`nfcts`) the app ran for another application (design-cli-delta 変更 C:
+ * when the app's window is running, commands are handed to it). main pushes it on
+ * PUSH_CHANNELS.externalOp; the renderer tells the operator (a toast for writes).
+ * Never carries secrets or tag content (I4).
+ */
+export interface ExternalOpEvent {
+  phase: 'start' | 'end';
+  command: CliCommandName;
+  /** The request writes to a tag (write-ndef / write-units / issue without --dry-run / --preview). Read-only requests send 'end' only. */
+  writes: boolean;
+  uid?: string | null;
+  kind?: TagKind | null;
+  /** 'end' only. */
+  ok?: boolean;
+  /** 'end' only: the result code (null = success). */
+  code?: CliCode | null;
+  /** 'end' only, write commands. */
+  wrote?: Wrote | null;
+}
+
 export interface IssueState {
   running: boolean;
   job: IssueJob | null;
@@ -80,6 +102,8 @@ export interface NfcApi {
   refreshReaders(): Promise<void>;
   /** Identify the tag on the active reader again (the "try again" button for cardState 'error' / 'unsupported'). */
   reidentify(): Promise<void>;
+  /** Forget the passwords the tag `uid` refused (memory and the record shared with the commands). */
+  forgetRefusedPasswords(uid: string): Promise<void>;
   /** null = automatic selection. */
   selectReader(name: string | null): Promise<void>;
   setDriverMode(mode: ReaderDriverMode): Promise<void>;
@@ -109,6 +133,8 @@ export interface NfcApi {
   stopIssue(): Promise<void>;
   getIssueState(): Promise<IssueState>;
   onIssueEvent(cb: (e: IssueEvent) => void): () => void;
+  /** A command run for another application (ExternalOpEvent). */
+  onExternalOp(cb: (e: ExternalOpEvent) => void): () => void;
   listIssueLog(query: { limit?: number; jobId?: string }): Promise<IssueLogEntry[]>;
   clearIssueLog(): Promise<void>;
 
@@ -139,6 +165,7 @@ export const INVOKE_CHANNELS = {
   getReaderStatus: 'reader:getStatus',
   refreshReaders: 'reader:refresh',
   reidentify: 'reader:reidentify',
+  forgetRefusedPasswords: 'reader:forgetRefusedPasswords',
   selectReader: 'reader:select',
   setDriverMode: 'reader:setDriverMode',
   setManualKind: 'reader:setManualKind',
@@ -171,6 +198,8 @@ export const PUSH_CHANNELS = {
   settings: 'push:settings',
   readerStatus: 'push:readerStatus',
   issueEvent: 'push:issueEvent',
+  /** ExternalOpEvent (design-cli-delta 変更 C.3). */
+  externalOp: 'push:externalOp',
 } as const;
 
 /** Error type thrown by the preload for a failed envelope. */
@@ -194,4 +223,6 @@ export const FILE_FILTERS = {
   ndef: { name: 'NDEF メッセージ', extensions: ['ndef'] },
   csv: { name: 'CSV', extensions: ['csv'] },
   json: { name: 'JSON', extensions: ['json'] },
+  /** Batch-issue template (src/shared/issue, design-cli §5.1). */
+  issueTemplate: { name: '一括発行テンプレート', extensions: ['nfcissue'] },
 } as const satisfies Record<string, FileFilter>;

@@ -16,6 +16,7 @@ const UID: Record<TagKind, string> = {
   NTAG213: '04A1B2C3D4E5F6',
   NTAG215: '04A1B2C3D4E5F7',
   NTAG216: '04A1B2C3D4E5F8',
+  NTAG203: '04A1B2C3D4E5F9', // NTAG203 cases: tests/renderer-ntag203.test.ts
   MIFARE_CLASSIC_1K: '0A1B2C3D',
   MIFARE_CLASSIC_4K: '0A1B2C3E',
   FELICA_LITE_S: '0102030405060708',
@@ -111,6 +112,21 @@ describe('planErase on NTAG', () => {
     if (!p.ok) throw new Error('plan failed');
     expect(p.writes.map((w) => w.unit)).not.toContain(5);
     expect(p.excluded.locked).toContain(5);
+  });
+});
+
+// NTAG203 (2026-11-22): the ranges and "never pages 0-3, 40, 41" are in
+// tests/renderer-ntag203.test.ts. Here: the shared lock decoder (page 40, NXP NTAG203
+// data sheet Rev. 3.0 Fig 7) keeps a locked page out of the erase.
+describe('planErase on NTAG203', () => {
+  it('a page locked by the dynamic lock (page 40 byte 0 bit 3: pages 24-27) is left out and reported', () => {
+    const tag = withUrl('NTAG203');
+    tag.data.set([0x11, 0x22, 0x33, 0x44], 25 * 4);
+    tag.data[40 * 4] |= 0x08;
+    const p = planErase(tag, 'all');
+    if (!p.ok) throw new Error('plan failed');
+    expect(p.writes.map((w) => w.unit)).not.toContain(25);
+    expect(p.excluded.locked).toContain(25);
   });
 });
 

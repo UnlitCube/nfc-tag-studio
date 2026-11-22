@@ -38,7 +38,7 @@ export type ErasePlan =
     }
   | { ok: false; mode: 'ndef'; ndef: Extract<NdefWritePlan, { ok: false }> };
 
-const NONE: HexWritePlan['excluded'] = { protected: [], locked: [], keyA: [], invalid: [], otp: [] };
+const NONE: HexWritePlan['excluded'] = { protected: [], locked: [], keyA: [], invalid: [], otp: [], counter: [] };
 
 export function planErase(target: TagImage, mode: EraseMode): ErasePlan {
   if (mode === 'ndef') {

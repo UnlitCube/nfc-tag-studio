@@ -28,7 +28,7 @@ import './ndef.css';
 import { useEffect, useMemo, useState } from 'react';
 import { Binary, Download, Eraser, FileCode2, FilePlus, FolderOpen, Nfc, PenLine, Send, Tag, Upload } from 'lucide-react';
 import type { TagKind } from '@shared/tags';
-import { TAG_KINDS, isFelica, isMifare, isNtag, specFor } from '@shared/tags';
+import { TAG_KINDS, isFelica, isMifare, isType2, specFor } from '@shared/tags';
 import type { NdefRecordDraft } from '@shared/ndef/types';
 import { decodeToDrafts, encodeDrafts } from '@shared/ndef';
 import type { WriteRequest } from '@shared/types';
@@ -116,7 +116,7 @@ export function planErrorText(t: TFunc, plan: Extract<NdefWritePlan, { ok: false
     case 'unsupported-kind':
       return t('ndef.plan.unsupported');
     case 'not-formatted':
-      return isNtag(plan.kind) ? t('ndef.plan.notFormattedNtag') : t('ndef.plan.notFormattedMifare');
+      return isType2(plan.kind) ? t('ndef.plan.notFormattedNtag') : t('ndef.plan.notFormattedMifare');
     case 'too-large':
       return t('ndef.plan.tooLarge', { bytes: plan.messageBytes, cap: plan.capacity ?? 0 });
     case 'unreadable':

@@ -24,6 +24,7 @@ import type { FlagEditorProps } from '../src/renderer/src/views/hex/FlagEditor';
 import {
   byteReadOnlyReason,
   deniedHint,
+  hexPasswordAfterWrite,
   keepReadOnlyUnits,
   newNtagPasswordProblem,
   ntagArmsWithoutPassword,
@@ -423,5 +424,43 @@ describe('FlagEditor render: deciding the password (R-UX-5)', () => {
   it('protection off: no form', () => {
     const img = blankImage('NTAG215', UID_A);
     expect(flags(new Uint8Array(img.data), img.data)).not.toContain('data-testid="flags-pw-panel"');
+  });
+
+  it('F1 / review N5: read protection that reaches the CC page (PROT = 1, AUTH0 <= 3) is warned about', () => {
+    const q = ntagPages('NTAG213');
+    const ntag213 = (auth0: number, prot: boolean) => {
+      const img = blankImage('NTAG213', UID_A);
+      img.data[q.cfg0 * 4 + 3] = auth0;
+      if (prot) img.data[q.cfg1 * 4] |= 0x80; // CFG1 ACCESS.PROT
+      // as read from the tag (already protected): no "decide the password" form in the way
+      return flags(new Uint8Array(img.data), img.data, { kind: 'NTAG213' });
+    };
+    const at3 = ntag213(3, true);
+    expect(at3).toContain('data-testid="flags-cc-protected"');
+    expect(at3).toContain('ページ 3 から読み取りも保護すると');
+    expect(ntag213(0, true)).toContain('data-testid="flags-cc-protected"');
+    expect(ntag213(4, true)).not.toContain('data-testid="flags-cc-protected"');
+    expect(ntag213(3, false), 'write protection only: the CC still reads').not.toContain('data-testid="flags-cc-protected"');
+  });
+});
+
+describe('the password of the binary editor after its write (D16-RAW-1, review N1)', () => {
+  const OLD = '12345678';
+  const NEW = 'A1B2C3D4';
+  it('the field follows a PWD the write set; the re-read counts as "read with the password" only when it sent one', () => {
+    // PWD page written: the field becomes the new PWD, the re-read used it
+    expect(hexPasswordAfterWrite({ pw: OLD, wrote: true, pwAfter: NEW, rereadAt: 200 })).toEqual({ password: NEW, pwReadAt: 200 });
+    // the PWD page untouched: the re-read sent the typed password
+    expect(hexPasswordAfterWrite({ pw: OLD, wrote: true, pwAfter: undefined, rereadAt: 200 })).toEqual({ password: null, pwReadAt: 200 });
+    // the same PWD written again (any case): the field stays
+    expect(hexPasswordAfterWrite({ pw: OLD.toLowerCase(), wrote: true, pwAfter: OLD, rereadAt: 200 })).toEqual({ password: null, pwReadAt: 200 });
+    // not known whether the PWD page was written: the re-read sent NO password - its 'denied'
+    // pages must not say "the password you entered did not open them"
+    expect(hexPasswordAfterWrite({ pw: OLD, wrote: true, pwAfter: null, rereadAt: 200 })).toEqual({ password: null, pwReadAt: null });
+    expect(deniedHint({ kind: 'NTAG213', deniedN: 3, noAuth: false, password: OLD, pwReadAt: null, readAt: 200 })).toBe('ntagNoPw');
+    // no re-read as this tag / no result / no password
+    expect(hexPasswordAfterWrite({ pw: OLD, wrote: true, pwAfter: NEW, rereadAt: null })).toEqual({ password: NEW, pwReadAt: null });
+    expect(hexPasswordAfterWrite({ pw: OLD, wrote: false, pwAfter: undefined, rereadAt: 200 })).toEqual({ password: null, pwReadAt: null });
+    expect(hexPasswordAfterWrite({ pw: undefined, wrote: true, pwAfter: undefined, rereadAt: 200 })).toEqual({ password: null, pwReadAt: null });
   });
 });

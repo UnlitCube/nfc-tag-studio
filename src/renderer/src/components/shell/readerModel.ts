@@ -12,13 +12,15 @@
 //    never mixed in one display.
 import type { CardInfo, ErrorCode, ReaderInfo, ReaderStatus, TagImage } from '@shared/types';
 import type { TagKind } from '@shared/tags';
-import { isFelica, isMifare, isNtag, specFor } from '@shared/tags';
+import { isFelica, isMifare, isNtag, isNtag203, kindFromVersion, specFor } from '@shared/tags';
 import { hexToBytes } from '@shared/hex';
 import { cardTypeFromAtr } from '@shared/cardType';
 import type { CardTypeInfo } from '@shared/cardType';
 import { readImageNdef } from '../../views/ndef/ndefPages';
 import type { DocSource, TagDoc } from '../../store/app';
 import { dirtyUnits } from '../../store/app';
+import { cardPasswordAuth } from '../../lib/readerState';
+import { type2LockSummary } from '../../lib/type2';
 
 /** The reader read/write actually use (same rule as lib/readerState.activeReaderInfo). */
 function activeOf(s: ReaderStatus): ReaderInfo | null {
@@ -192,19 +194,21 @@ export function errorFollowUp(error: ErrorCode): 'protected' | 'retry' | 'none' 
 
 /**
  * Can the reader in use authenticate with an NTAG password (PWD_AUTH)?
- * Only readers with raw commands (ACR122U / transparent) can; a storage-only
- * reader (Sony PaSoRi) cannot - it refuses protected pages with 63 00 even with
- * the right password (CLAUDE.md, measured 2026-11-12). Known from the tag on the
- * active reader (CardInfo.rawCommands) or from a forced "storage" transport;
- * 'unknown' while no tag is on the reader.
+ * Readers with raw commands (ACR122U / transparent) can, and so can a reader that
+ * opens a raw session for it (D16, 2026-11-22: Sony PaSoRi 4.0 - CardInfo.rawSession
+ * / ReaderStatus.activeRawSession). A storage-only reader (Sony PaSoRi 3.0)
+ * cannot - it refuses protected pages with 63 00 even with the right password
+ * (CLAUDE.md, measured 2026-11-12). Known from the tag on the active reader or
+ * from the transport main resolved for it; 'unknown' while neither is known.
  */
 export type AuthSupport = 'yes' | 'no' | 'unknown';
 
 export function passwordAuthSupport(s: ReaderStatus | null): AuthSupport {
-  const card = s?.card ?? null;
-  if (card) return card.rawCommands ? 'yes' : 'no';
-  // No tag: the transport main resolved for the active reader (D11).
-  if (s?.activeDriver) return s.activeDriver === 'storage' ? 'no' : 'yes';
+  // A tag on the reader: what works with it (F2: a MIFARE / FeliCa on a PaSoRi 4.0 is the reader's say).
+  const withCard = s ? cardPasswordAuth(s) : null;
+  if (withCard !== null) return withCard ? 'yes' : 'no';
+  // No tag: the transport main resolved for the active reader (D11), or its raw session (D16).
+  if (s?.activeDriver) return s.activeDriver !== 'storage' || s.activeRawSession ? 'yes' : 'no';
   if (s?.driverMode === 'storage') return 'no';
   return 'unknown';
 }
@@ -216,6 +220,19 @@ export type DeniedHelp =
   /** MIFARE sectors: the automatic read tries only the public standard keys (D9). */
   | { kind: 'mifare'; autoRead: boolean }
   | { kind: 'other' };
+
+/**
+ * D16 (2026-11-22): offer "Look closer" (a read with ReadOptions.details: model,
+ * NFC counter, signature) for the NTAG on the active reader when only a raw
+ * session can get them (card.rawSession on a storage transport - Sony PaSoRi 4.0).
+ * A raw transport reads them on every read, and a storage reader with no raw
+ * session cannot read them: no offer then. Pure.
+ */
+export function detailsReadOffered(s: ReaderStatus | null): boolean {
+  const card = s?.card ?? null;
+  if (!s || !card || s.cardState !== 'ready' || card.readerName !== s.activeReader) return false;
+  return !!card.kind && isNtag(card.kind) && card.rawSession === true && !card.rawCommands;
+}
 
 export function deniedHelp(kind: TagKind, s: ReaderStatus | null, autoRead: boolean): DeniedHelp {
   if (isNtag(kind)) return { kind: 'ntag', auth: passwordAuthSupport(s) };
@@ -276,10 +293,46 @@ export interface DocSummary {
   ndefRecords: number | null;
   ndefApplicable: boolean;
   counter: number | null;
+  /**
+   * NTAG model from what GET_VERSION answered (doc.original.ntag.version, D16):
+   * `name` = the model it names, null when it names no model this app knows (the
+   * hex is shown then). null = not read (storage read without the details).
+   */
+  model: { name: string | null; version: string } | null;
+  /** Originality signature (32 bytes, hex) as read - not verified. null = not read. */
+  signature: string | null;
+  /**
+   * Lock bits of a Type 2 tag (NTAG21x / NTAG203) as read / opened: 'set' = some
+   * static or dynamic lock bit is set (one-way). null = not Type 2, or the lock
+   * pages were not read.
+   */
+  locks: 'none' | 'set' | null;
+  /** The kind has no password feature at all (NTAG203: no PWD / PACK / CFG pages). */
+  noPassword: boolean;
   dirty: number;
   denied: number;
   unread: number;
   onReader: DocOnReader;
+}
+
+/** GET_VERSION hex -> the model it names (DocSummary.model). */
+function ntagModel(version: string | null): DocSummary['model'] {
+  if (!version) return null;
+  let kind: TagKind | null = null;
+  try {
+    kind = kindFromVersion(hexToBytes(version));
+  } catch {
+    kind = null;
+  }
+  return { name: kind ? specFor(kind).displayName : null, version };
+}
+
+/** A 32-byte signature as 8 groups of 4 bytes, so it wraps between groups only. */
+export function signatureGroups(hex: string): string[] {
+  const clean = hex.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  const out: string[] = [];
+  for (let i = 0; i < clean.length; i += 8) out.push(clean.slice(i, i + 8));
+  return out;
 }
 
 export function docSummary(doc: TagDoc, s: ReaderStatus | null): DocSummary {
@@ -295,6 +348,10 @@ export function docSummary(doc: TagDoc, s: ReaderStatus | null): DocSummary {
     ndefRecords: ndefRecordCount(doc.original),
     ndefApplicable: !isFelica(kind),
     counter: doc.original.ntag?.counter ?? null,
+    model: ntagModel(doc.original.ntag?.version ?? null),
+    signature: doc.original.ntag?.signature || null,
+    locks: type2LockSummary(doc.original),
+    noPassword: isNtag203(kind),
     dirty: dirtyUnits(doc).length,
     denied,
     unread,

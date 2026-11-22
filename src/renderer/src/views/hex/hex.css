@@ -195,6 +195,9 @@
 .hx-swatch.region-dynlock {
   background: var(--region-dynlock);
 }
+.hx-swatch.region-counter {
+  background: var(--region-counter);
+}
 .hx-swatch.region-config {
   background: var(--region-config);
 }
@@ -342,6 +345,9 @@
 }
 .hx-row.region-dynlock {
   background: var(--region-dynlock);
+}
+.hx-row.region-counter {
+  background: var(--region-counter);
 }
 .hx-row.region-config {
   background: var(--region-config);
@@ -650,6 +656,11 @@
 .hx-cell.region-dynlock:not(.changed):not(.sel):not(.cursor),
 .hx-achar.region-dynlock:not(.changed):not(.sel):not(.cursor) {
   background: var(--region-dynlock);
+}
+/* NTAG203 page 41: the 16-bit one-way counter */
+.hx-cell.region-counter:not(.changed):not(.sel):not(.cursor),
+.hx-achar.region-counter:not(.changed):not(.sel):not(.cursor) {
+  background: var(--region-counter);
 }
 .hx-cell.region-config:not(.changed):not(.sel):not(.cursor),
 .hx-achar.region-config:not(.changed):not(.sel):not(.cursor) {

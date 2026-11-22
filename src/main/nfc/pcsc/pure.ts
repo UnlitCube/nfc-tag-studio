@@ -24,6 +24,8 @@ export const SCARD_SHARE_SHARED = 2;
 export const SCARD_SHARE_EXCLUSIVE = 1;
 export const SCARD_SHARE_DIRECT = 3;
 
+/** No protocol (SCARD_SHARE_DIRECT handles: the reader itself, for SCardControl). */
+export const SCARD_PROTOCOL_UNDEFINED = 0;
 export const SCARD_PROTOCOL_T0 = 1;
 export const SCARD_PROTOCOL_T1 = 2;
 export const SCARD_PROTOCOL_T0_OR_T1 = SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1; // 3
@@ -78,6 +80,8 @@ export const SCARD_F_UNKNOWN_ERROR = 0x80100014;
 export const SCARD_E_NOT_TRANSACTED = 0x80100016;
 export const SCARD_E_READER_UNAVAILABLE = 0x80100017;
 export const SCARD_E_NO_SERVICE = 0x8010001d;
+/** Windows value (winerror.h; pcsc-lite uses 0x8010001F). Only our own control() stub returns it. */
+export const SCARD_E_UNSUPPORTED_FEATURE = 0x80100022;
 export const SCARD_E_SERVICE_STOPPED = 0x8010001e;
 export const SCARD_E_CARD_UNSUPPORTED = 0x8010001c;
 export const SCARD_E_NO_READERS_AVAILABLE = 0x8010002e;
@@ -157,6 +161,7 @@ const RV_NAMES: Record<number, string> = {
   [SCARD_E_READER_UNAVAILABLE]: 'SCARD_E_READER_UNAVAILABLE',
   [SCARD_E_CARD_UNSUPPORTED]: 'SCARD_E_CARD_UNSUPPORTED',
   [SCARD_E_NO_SERVICE]: 'SCARD_E_NO_SERVICE',
+  [SCARD_E_UNSUPPORTED_FEATURE]: 'SCARD_E_UNSUPPORTED_FEATURE',
   [SCARD_E_SERVICE_STOPPED]: 'SCARD_E_SERVICE_STOPPED',
   [SCARD_E_NO_READERS_AVAILABLE]: 'SCARD_E_NO_READERS_AVAILABLE',
   [SCARD_E_COMM_DATA_LOST]: 'SCARD_E_COMM_DATA_LOST',
@@ -357,10 +362,15 @@ export function cardSwapSuspected(
  * reuses the shared heuristic so USB security tokens are not treated as NFC
  * readers (I6).
  */
-export function readerInfoFrom(name: string, eventState: number, atr: Uint8Array | null): ReaderInfo {
+export function readerInfoFrom(
+  name: string,
+  eventState: number,
+  atr: Uint8Array | null,
+  platform: string = process.platform,
+): ReaderInfo {
   const present = isPresent(eventState);
   const atrBytes = present && atr && atr.length > 0 ? atr : null;
-  return {
+  const info: ReaderInfo = {
     name,
     likelyContactless: isLikelyContactlessReader(name, atrBytes),
     cardPresent: present,
@@ -368,6 +378,10 @@ export function readerInfoFrom(name: string, eventState: number, atr: Uint8Array
     atr: atrBytes ? bytesToHex(atrBytes) : null,
     virtual: false,
   };
+  // D16: set only when true (the contract says absent = false), so every other
+  // reader's snapshot keeps its old shape.
+  if (supportsRawSession(name, platform)) info.rawSession = true;
+  return info;
 }
 
 /** Stable equality for a reader-list snapshot (to debounce 'readers' events). */
@@ -382,7 +396,8 @@ export function readerListEqual(a: ReaderInfo[], b: ReaderInfo[]): boolean {
       x.cardPresent !== y.cardPresent ||
       x.inUse !== y.inUse ||
       x.atr !== y.atr ||
-      x.virtual !== y.virtual
+      x.virtual !== y.virtual ||
+      (x.rawSession ?? false) !== (y.rawSession ?? false)
     ) {
       return false;
     }
@@ -403,4 +418,240 @@ export function statusWord(resp: Uint8Array): number {
 /** True when the response ends in 90 00. */
 export function isSuccessSw(resp: Uint8Array): boolean {
   return statusWord(resp) === 0x9000;
+}
+
+// ---------------------------------------------------------------------------
+// D16 (2026-11-22): raw session on the escape channel (Sony PaSoRi 4.0)
+// ---------------------------------------------------------------------------
+//
+// Measured on the dev PC with a PaSoRi 4.0 ("SONY FeliCa Port/PaSoRi 4.0 0") and
+// an NTAG213: a PC/SC part 3 transparent session only works over SCardControl
+// (SCARD_CTL_CODE(3500) = 0x3136B0) on a SCARD_SHARE_DIRECT handle. Started over a
+// shared handle (SCardTransmit), Windows drops that handle (REMOVED_CARD), End
+// can no longer be sent, and the reader detects no tag until an End arrives over
+// a direct handle. While the session is open Windows reports the reader EMPTY;
+// ~0.4 s (385-410 ms) after End it reports the tag PRESENT again (same ATR) and
+// then probes it for another ~0.4-0.7 s (DIRECT connects answer
+// SHARING_VIOLATION, INUSE flashes several times).
+
+/** The SCardControl function number of the PC/SC part 3 / CCID escape (SCARD_CTL_CODE(3500)). */
+export const SCARD_CTL_ESCAPE = 3500;
+
+/**
+ * SCARD_CTL_CODE(n), the dwControlCode of SCardControl. Windows (winsmcrd.h):
+ * CTL_CODE(FILE_DEVICE_SMARTCARD = 0x31, n, METHOD_BUFFERED, FILE_ANY_ACCESS) =
+ * (0x31 << 16) | (n << 2) - 3500 gives 0x3136B0, the value measured to work on the
+ * PaSoRi 4.0 (2026-11-22). pcsc-lite (reader.h): 0x42000000 + n (unused: raw
+ * sessions are Windows-only, see supportsRawSession).
+ */
+export function scardCtlCode(n: number, platform: string): number {
+  return platform === 'win32' ? ((0x31 << 16) | (n << 2)) >>> 0 : (0x42000000 + n) >>> 0;
+}
+
+const RAW_SESSION_NAME = /PaSoRi\s*4\.0|RC-S300/i;
+
+/**
+ * The reader can open a raw session (ReaderInfo.rawSession): a Sony PaSoRi 4.0
+ * (RC-S300) on Windows. Decided by NAME only - the escape channel is never probed,
+ * so a USB token / YubiKey never receives an SCardControl (I6) - and the name must
+ * also look like an NFC reader. PaSoRi 3.0 (RC-S380) answers 6A 81 to every raw
+ * wrap (2026-11-09) and does not match. Linux / macOS: false (Winscard.control is
+ * bound on Windows only).
+ */
+export function supportsRawSession(name: string, platform: string): boolean {
+  return platform === 'win32' && RAW_SESSION_NAME.test(name) && isLikelyContactlessReader(name, null);
+}
+
+/** Start transparent session: FF C2 00 00 02 81 00 (answer C0 03 00 90 00 90 00). */
+export const RAW_SESSION_START = Uint8Array.of(0xff, 0xc2, 0x00, 0x00, 0x02, 0x81, 0x00);
+/** End transparent session: FF C2 00 00 02 82 00. */
+export const RAW_SESSION_END = Uint8Array.of(0xff, 0xc2, 0x00, 0x00, 0x02, 0x82, 0x00);
+/**
+ * Switch Protocol to ISO/IEC 14443-A layer 3: FF C2 00 02 04 8F 02 00 03 (~20 ms,
+ * answer C0 03 00 90 00 8F 01 00 90 00). It re-selects the tag; from then on the
+ * reader adds / checks CRC-A. Without it, exchanges after Start sometimes carry a
+ * CRC-A and sometimes not (state left over from an earlier session), so the
+ * backend always switches before handing the session out.
+ */
+export const RAW_SWITCH_A_LAYER3 = Uint8Array.of(0xff, 0xc2, 0x00, 0x02, 0x04, 0x8f, 0x02, 0x00, 0x03);
+
+/**
+ * FF C2 00 00 (start / end a session) = 'manage', FF C2 00 02 (switch protocol) =
+ * 'switch'. Over a SHARED connection to a raw-session reader both lock the reader
+ * up (above), so the backend refuses them there; inside a raw session only the
+ * switch is allowed (Start / End belong to the backend).
+ */
+export function rawSessionFrameKind(apdu: Uint8Array): 'manage' | 'switch' | null {
+  if (apdu.length < 4 || apdu[0] !== 0xff || apdu[1] !== 0xc2 || apdu[2] !== 0x00) return null;
+  if (apdu[3] === 0x00) return 'manage';
+  if (apdu[3] === 0x02) return 'switch';
+  return null;
+}
+
+/**
+ * The generic error status data object of a PC/SC part 3 response,
+ * C0 03 <position> <SW1> <SW2>: `pos` = which data object of the command failed
+ * (0 = none), `sw` = 0x9000 when it succeeded (measured: 0x6401 = no answer from
+ * the tag, 0x6300 = the tag's answer failed the reader's checks). null when the
+ * response carries no C0 object or its BER-TLV is malformed. The trailing SW1 SW2
+ * of the whole response (statusWord) is separate: it is 90 00 even when C0
+ * reports a failure.
+ */
+export function c0Status(resp: Uint8Array): { pos: number; sw: number } | null {
+  if (resp.length < 2) return null;
+  const end = resp.length - 2;
+  let i = 0;
+  while (i < end) {
+    let tag = resp[i++];
+    if ((tag & 0x1f) === 0x1f) {
+      // multi-byte tag (e.g. 5F 46, the timer): continuation bytes have bit 8 set
+      let more = true;
+      while (more) {
+        if (i >= end) return null;
+        const b = resp[i++];
+        tag = ((tag << 8) | b) >>> 0;
+        more = (b & 0x80) !== 0;
+      }
+    }
+    if (i >= end) return null;
+    let len = resp[i++];
+    if (len === 0x81) {
+      if (i >= end) return null;
+      len = resp[i++];
+    } else if (len === 0x82) {
+      if (i + 1 >= end) return null;
+      len = (resp[i] << 8) | resp[i + 1];
+      i += 2;
+    } else if (len > 0x7f) {
+      return null;
+    }
+    if (i + len > end) return null;
+    if (tag === 0xc0 && len === 3) return { pos: resp[i], sw: (resp[i + 1] << 8) | resp[i + 2] };
+    i += len;
+  }
+  return null;
+}
+
+/** A session-management frame (Start / Switch / End) succeeded: SW 90 00 and C0 status 90 00. */
+export function rawFrameOk(resp: Uint8Array): boolean {
+  return statusWord(resp) === 0x9000 && c0Status(resp)?.sw === 0x9000;
+}
+
+/**
+ * Upper bound for the reader to report the tag again after End (measured
+ * 385-410 ms, 2026-11-22). Past it the tag is taken as really gone (card-removed).
+ */
+export const RAW_SESSION_RETURN_MS = 2500;
+
+/**
+ * After End, the tag must be reported PRESENT this long without a break before
+ * the mask is released (2026-11-22, real PaSoRi 4.0 in the app: right after the
+ * tag came back, Windows reported it EMPTY once more - the next raw session then
+ * found no tag. A first PRESENT is not proof the reader has settled).
+ */
+export const RAW_RETURN_STABLE_MS = 800;
+
+/**
+ * A reader's raw session: open, or ended at `closedAt` (epoch ms) and waiting for
+ * PRESENT; `presentSince` = since when it has been PRESENT without a break.
+ */
+export type RawSessionPhase = { phase: 'open' } | { phase: 'closing'; closedAt: number; presentSince?: number };
+
+/**
+ * What the poll does with a reader that has (or just had) a raw session of ours,
+ * given its presence in this poll. Windows reports the reader EMPTY for the whole
+ * session and ~0.4 s after End, so the backend keeps showing the reader as it was
+ * before the session:
+ *  - 'mask'    keep the pre-session presence / ATR, emit nothing (session open,
+ *              or ended but the tag not reported again yet);
+ *  - 'release' the tag is reported again after End: stop masking and take the
+ *              current state as the new baseline (no card-inserted);
+ *  - 'expire'  still EMPTY `limitMs` after End: stop masking and let the normal
+ *              diff report card-removed (the tag was really taken away).
+ */
+export function rawSessionMaskDecision(
+  s: RawSessionPhase,
+  presentNow: boolean,
+  now: number,
+  limitMs: number = RAW_SESSION_RETURN_MS,
+  stableMs: number = RAW_RETURN_STABLE_MS,
+): 'mask' | 'release' | 'expire' {
+  if (s.phase === 'open') return 'mask';
+  if (presentNow) {
+    // PRESENT must hold for stableMs (the caller tracks presentSince). Past the
+    // limit plus that window, a present tag is released whatever it did before.
+    if (s.presentSince !== undefined && now - s.presentSince >= stableMs) return 'release';
+    if (now - s.closedAt >= limitMs + stableMs) return 'release';
+    return stableMs <= 0 ? 'release' : 'mask';
+  }
+  return now - s.closedAt >= limitMs ? 'expire' : 'mask';
+}
+
+/** Track the unbroken PRESENT run of a closing raw-session mask (mutates `s`). */
+export function noteRawReturnPresence(s: RawSessionPhase, presentNow: boolean, now: number): void {
+  if (s.phase !== 'closing') return;
+  if (!presentNow) delete s.presentSince;
+  else if (s.presentSince === undefined) s.presentSince = now;
+}
+
+/** Win32 ERROR_INVALID_FUNCTION, as SCardControl's return value (see isEscapeUnsupportedRv). */
+export const WIN32_ERROR_INVALID_FUNCTION = 0x00000001;
+/** Win32 ERROR_NOT_SUPPORTED, as SCardControl's return value (see isEscapeUnsupportedRv). */
+export const WIN32_ERROR_NOT_SUPPORTED = 0x00000032;
+
+/**
+ * D16-INV-7 (2026-11-22): return codes with which SCardControl says "this reader /
+ * driver does not take the escape command" - a property of the PC, not a passing
+ * condition of the tag or of Windows: SCARD_E_UNSUPPORTED_FEATURE (also our own
+ * stub when SCardControl is not bound), SCARD_E_INVALID_PARAMETER,
+ * SCARD_E_NOT_TRANSACTED, and the Win32 ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED
+ * that drivers without escape support are reported to return (the Microsoft CCID
+ * class driver needs the EscapeCommandEnable registry value - not measured here;
+ * the Sony driver on the dev PC accepts the escape). A tag that does not answer,
+ * SHARING_VIOLATION or a removed card is NOT in this set.
+ */
+export function isEscapeUnsupportedRv(rv: number | bigint): boolean {
+  const c = normalizeRv(rv);
+  return (
+    c === SCARD_E_UNSUPPORTED_FEATURE ||
+    c === SCARD_E_INVALID_PARAMETER ||
+    c === SCARD_E_NOT_TRANSACTED ||
+    c === WIN32_ERROR_INVALID_FUNCTION ||
+    c === WIN32_ERROR_NOT_SUPPORTED
+  );
+}
+
+/**
+ * PCSC-2 (2026-11-22): return codes of the recovery End's DIRECT connect that are
+ * worth trying again on a later poll (another process holds the reader, the reader
+ * is busy for a moment, or a native fault turned into SCARD_F_INTERNAL_ERROR),
+ * instead of leaving a possibly locked-up reader alone for the rest of the context.
+ */
+export function isRawRecoveryRetryRv(rv: number | bigint): boolean {
+  const c = normalizeRv(rv);
+  return (
+    c === SCARD_E_SHARING_VIOLATION ||
+    c === SCARD_E_NOT_READY ||
+    c === SCARD_E_TIMEOUT ||
+    c === SCARD_E_READER_UNAVAILABLE ||
+    c === SCARD_F_COMM_ERROR ||
+    c === SCARD_F_INTERNAL_ERROR
+  );
+}
+
+/**
+ * Return codes a SHARED SCardConnect may give right after one of our raw sessions,
+ * while Windows re-detects and probes the tag (measured 2026-11-22: shared
+ * connections worked ~1 s after End and got REMOVED_CARD before; DIRECT ones got
+ * SHARING_VIOLATION for ~0.4 s after PRESENT came back). Retried for a short while
+ * instead of failing the operation.
+ */
+export function isRawSettleTransientRv(rv: number | bigint): boolean {
+  const c = normalizeRv(rv);
+  return (
+    c === SCARD_E_SHARING_VIOLATION ||
+    c === SCARD_W_REMOVED_CARD ||
+    c === SCARD_W_RESET_CARD ||
+    c === SCARD_E_NO_SMARTCARD
+  );
 }

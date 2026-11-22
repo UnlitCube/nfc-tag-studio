@@ -33,7 +33,7 @@
         <div>
           <span class="eyebrow">無料・オープンソース（MIT）</span>
           <h1><span class="nb">自組織の NFC タグを、</span><span class="nb">迷わず発行・編集する。</span></h1>
-          <p class="lead">NTAG213/215/216・MIFARE Classic・FeliCa Lite-S を、読み取り・編集・書き込み・バックアップ・一括発行する Windows のデスクトップアプリです。社員証や会員証への ID の採番、URL や Wi-Fi の書き込みに使えます。</p>
+          <p class="lead">NTAG213/215/216・NTAG203・MIFARE Classic・FeliCa Lite-S を、読み取り・編集・書き込み・バックアップ・一括発行する Windows のデスクトップアプリです。社員証や会員証への ID の採番、URL や Wi-Fi の書き込みに使えます。</p>
           <div class="actions">
             <a class="btn btn-primary" href="https://github.com/UnlitCube/nfc-tag-studio/releases">ダウンロード</a>
             <a class="btn" href="https://github.com/UnlitCube/nfc-tag-studio/wiki">使い方を読む</a>
@@ -90,12 +90,14 @@
               <tr><th scope="col">リーダー</th><th scope="col">NTAG213/215/216</th><th scope="col">FeliCa Lite-S</th><th scope="col">MIFARE Classic</th><th scope="col">確かめ方</th></tr>
             </thead>
             <tbody>
-              <tr><td>Sony PaSoRi（RC-S380）</td><td>読み書き（パスワード認証・カウンタは不可）</td><td>読み書き</td><td>まだ確かめていません</td><td><span class="tag-ok">実物で確認</span></td></tr>
+              <tr><td>Sony PaSoRi 4.0</td><td>読み書き・パスワード認証・カウンタ・署名（Windows）</td><td>読み書き</td><td>まだ確かめていません</td><td><span class="tag-ok">実物で確認</span></td></tr>
+              <tr><td>Sony PaSoRi 3.0（RC-S380）</td><td>読み書き（パスワード認証・カウンタは不可）</td><td>読み書き</td><td>まだ確かめていません</td><td><span class="tag-ok">実物で確認</span></td></tr>
               <tr><td>ACR122U など</td><td>読み書き・パスワード認証・カウンタ</td><td>読み書き</td><td>運用者の鍵で読み書き</td><td><span class="tag-sim">仮想リーダーで確認</span></td></tr>
               <tr><td>仮想リーダー（アプリに内蔵）</td><td>すべて</td><td>すべて</td><td>すべて</td><td>—</td></tr>
             </tbody>
           </table>
         </div>
+        <p class="meta">NTAG203（NTAG21x の前の世代）も、NTAG213/215/216 と同じように読み書き・NDEF・消去・完全初期化・一括発行に使えます。パスワード保護・署名・NFC カウンタの機能は、タグ自体にありません。</p>
         <p class="meta">詳しくは Wiki の <a href="https://github.com/UnlitCube/nfc-tag-studio/wiki/対応リーダーとタグ">対応リーダーとタグ</a> を見てください。</p>
       </div>
     </section>
@@ -132,9 +134,10 @@
         <h2>いまの制限</h2>
         <ul class="notes">
           <li>Windows（x64）専用です。macOS・Linux 向けの配布物はありません。</li>
-          <li>Sony PaSoRi などストレージ方式のリーダーでは、NTAG のパスワード認証・NFC カウンタ・署名の読み取りは使えません。</li>
+          <li>Sony PaSoRi 3.0 などストレージ方式だけのリーダーでは、NTAG のパスワード認証・NFC カウンタ・署名の読み取りは使えません（PaSoRi 4.0 では使えます）。</li>
           <li>ACR122U などのリーダーと MIFARE Classic は、仮想リーダーでだけ確かめています。</li>
           <li>FeliCa は Lite-S だけに対応しています。交通系 IC などには対応していません。</li>
+          <li>NTAG203 のページ 40（動的ロック）・41（片方向のカウンタ）は、書くと戻せません。</li>
         </ul>
         <p class="meta">変更の記録は <a href="https://github.com/UnlitCube/nfc-tag-studio/blob/master/CHANGELOG.md">CHANGELOG</a> にあります。</p>
       </div>

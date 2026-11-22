@@ -74,7 +74,7 @@ export function LastWriteCallout() {
       {last.reactivate ? (
         <div className="last-write-reactivate" data-testid="last-write-reactivate">
           <RefreshCw size={14} aria-hidden />
-          <span>{t('op.write.reactivate')}</span>
+          <span>{t(last.reactivateNext ? 'op.write.reactivateNext' : 'op.write.reactivate')}</span>
         </div>
       ) : null}
       <div className="last-write-meta small">

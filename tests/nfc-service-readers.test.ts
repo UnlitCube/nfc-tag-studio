@@ -741,6 +741,43 @@ describe('identification that cannot confirm the kind is an error with a reason,
     expect(f.sentTo(PASORI).filter((a) => !a.startsWith('FFCA'))).toEqual([]);
   });
 
+  // 2026-11-22 CLI review (I6): `nfcts read --kind NTAG213` calls setManualKind with no
+  // look at the ATR, and identifyWith returned the manual kind BEFORE the IC-card check -
+  // a My Number card became an NTAG213 and the read sent it FF B0 (FF 82 / FF 86 with a
+  // MIFARE kind) and printed its random UID. The IC-card check now comes first.
+  for (const [when, kind] of [
+    ['set while the card is on the reader', 'NTAG213'],
+    ['set before the card is placed (binds to the next tag)', 'MIFARE_CLASSIC_1K'],
+  ] as const) {
+    it(`a manual kind never applies to an IC card (${when}, ${kind}): UID only, "unsupported", the read refused`, async () => {
+      const f = devPcLayout();
+      await startService(f);
+      const myNumberAtr = hexToBytes('3B888001000005E0B381A1007F');
+      const pupi = hexToBytes('C0A1B2C3');
+      const place = () =>
+        f.placeRaw(PASORI, myNumberAtr, (apdu) =>
+          apdu[0] === 0xff && apdu[1] === 0xca ? Uint8Array.from([...pupi, 0x90, 0x00]) : Uint8Array.from([...new Uint8Array(16), 0x90, 0x00]),
+        );
+      if (when.startsWith('set while')) {
+        place();
+        await settle(ALL_TRIES_MS);
+        await svc.setManualKind(kind);
+      } else {
+        await svc.setManualKind(kind);
+        place();
+      }
+      await settle(ALL_TRIES_MS);
+      expect(svc.getStatus()).toMatchObject({ cardState: 'unsupported', card: { kind: null } });
+      expect(svc.getStatus().card?.kindSource ?? null).not.toBe('manual');
+      await expect(svc.readTag({})).rejects.toMatchObject({ code: 'UNSUPPORTED_TAG' });
+      await expect(svc.writeTag({ kind, expectedUid: null, writes: [u(4, kind === 'NTAG213' ? '01020304' : '00112233445566778899AABBCCDDEEFF')], allowProtected: false, verify: false })).rejects.toMatchObject({
+        code: 'KIND_MISMATCH',
+      });
+      expect(f.sentTo(PASORI).length).toBeGreaterThan(0);
+      expect(f.sentTo(PASORI).filter((a) => !a.startsWith('FFCA'))).toEqual([]);
+    });
+  }
+
   it('a FeliCa card that gives no usable answer (transport failure) is a read error, not "unsupported"', async () => {
     const f = devPcLayout();
     await startService(f);

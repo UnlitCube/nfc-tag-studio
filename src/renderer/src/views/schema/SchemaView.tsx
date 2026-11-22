@@ -8,7 +8,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Database, FileDown, FileUp, Hash, ListPlus, Plus, Save, Send, Trash2 } from 'lucide-react';
 import type { TagKind } from '@shared/tags';
-import { TAG_KINDS, isNtag, specFor } from '@shared/tags';
+import { TAG_KINDS, specFor } from '@shared/tags';
 import type { DataSchema, FieldSource, FieldType, SchemaArea, SchemaIssue } from '@shared/schema/types';
 import { parseSchemaFile, schemaPresets, serializeSchema, validateSchema } from '@shared/schema';
 import { FILE_FILTERS } from '@shared/api';
@@ -479,7 +479,7 @@ function AreaEditor({
   onArea: (area: SchemaArea) => void;
   t: ReturnType<typeof useT>;
 }) {
-  const unitLabel = isNtag(kind) ? t('schema.area.page') : t('schema.area.block');
+  const unitLabel = specFor(kind).unit === 'page' ? t('schema.area.page') : t('schema.area.block');
   return (
     <div className="stack">
       <div className="grid-2">

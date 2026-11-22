@@ -31,9 +31,43 @@ export type BackendEvent =
    */
   | { type: 'card-changed'; reader: string; atr: Uint8Array };
 
+/**
+ * D16 (2026-11-22, Sony PaSoRi 4.0): how to open a card.
+ */
+export interface ConnectOptions {
+  /**
+   * Open the card inside a raw session on the reader's escape channel instead of
+   * a shared connection. Only for readers whose ReaderInfo.rawSession is true
+   * (Sony PaSoRi 4.0 on Windows); other readers reject it (OpError 'READ_FAILED').
+   *
+   * Measured 2026-11-22 on a PaSoRi 4.0 + NTAG213: the session is a PC/SC part 3
+   * transparent session (Start = FF C2 00 00 02 81 00, Switch Protocol ISO/IEC
+   * 14443-A layer 3 = FF C2 00 02 04 8F 02 00 03, End = FF C2 00 00 02 82 00) sent
+   * over SCardControl(SCARD_CTL_CODE(3500)) on a SCARD_SHARE_DIRECT handle. Started
+   * over a shared handle instead, Windows drops the handle (REMOVED_CARD) and the
+   * reader stays in the session, detecting no tag until an End arrives.
+   *
+   * The backend sends Start + Switch Protocol before connect() resolves (rejects
+   * 'NO_CARD' when no NFC-A tag answers the switch) and always sends End on
+   * disconnect(). While the session is open - and until the reader reports the
+   * tag again after End, at most a few seconds - the backend keeps reporting the
+   * reader's previous presence / ATR and emits no card-removed / card-inserted for
+   * it (Windows sees the tag removed meanwhile).
+   */
+  rawSession?: boolean;
+}
+
 export interface CardConnection {
   readonly readerName: string;
   readonly atr: Uint8Array;
+  /**
+   * D16: this connection is a raw session (ConnectOptions.rawSession). transmit()
+   * then sends each APDU over the reader's escape channel: only PC/SC part 3
+   * transparent frames (FF C2 ..) work - storage pseudo-APDUs (FF CA / FF B0 /
+   * FF D6) answer 69 85. The ISO 14443-A tag is selected (layer 3, the reader
+   * adds / checks CRC-A). Absent / false = an ordinary shared connection.
+   */
+  readonly rawSession?: boolean;
   /**
    * Send one APDU, resolve with the full response INCLUDING SW1 SW2.
    * Rejects with OpError('CARD_REMOVED') when the card left the field,
@@ -53,6 +87,9 @@ export interface ReaderBackend {
   refresh(): Promise<void>;
   /** Last known reader list. */
   readers(): ReaderInfo[];
-  /** Connect (shared mode) to the card on `readerName`. Rejects OpError('NO_CARD') when empty. */
-  connect(readerName: string): Promise<CardConnection>;
+  /**
+   * Connect to the card on `readerName`: shared mode, or a raw session when
+   * opts.rawSession (D16). Rejects OpError('NO_CARD') when empty.
+   */
+  connect(readerName: string, opts?: ConnectOptions): Promise<CardConnection>;
 }

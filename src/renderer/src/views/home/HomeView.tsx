@@ -18,6 +18,10 @@
 //    sectors it could not open get "Read with registered keys" (a manual read).
 //  - E2E-UX-9: starting the trial no longer scrolls down to the virtual-reader
 //    panel (that cut off the "using the virtual reader" note and the document).
+//  - D16 (2026-11-22): on a reader that opens a raw session only when asked (Sony
+//    PaSoRi 4.0), an NTAG gets "Look closer" (a read with ReadOptions.details):
+//    the model (GET_VERSION), the NFC counter and the signature (shown, not
+//    verified) appear with the document. Never part of the automatic read.
 import { Fragment, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
@@ -34,6 +38,7 @@ import {
   Nfc,
   RefreshCw,
   ScanLine,
+  ScanSearch,
   Settings as SettingsIcon,
   Stamp,
   Usb,
@@ -54,7 +59,7 @@ import { api } from '../../lib/api';
 import { readCurrentTag } from '../../lib/ops';
 import { activeReaderInfo, tagOpBlock } from '../../lib/readerState';
 import { formatDateTime, formatUid, kindLabel } from '../../lib/format';
-import { cardTypeOf, deniedHelp, docSummary, errorFollowUp, tagGuide } from '../../components/shell/readerModel';
+import { cardTypeOf, deniedHelp, detailsReadOffered, docSummary, errorFollowUp, signatureGroups, tagGuide } from '../../components/shell/readerModel';
 import type { ReaderProblem, TagGuide } from '../../components/shell/readerModel';
 import { CardTypeDetails, cardRadioText } from '../../components/CardTypeDetails';
 import type { CardInfo } from '@shared/types';
@@ -130,6 +135,16 @@ export function HomeView() {
     }
   }
 
+  /** D16: "Look closer" - the same read into this screen's document, plus model / counter / signature. */
+  async function onDetails() {
+    setLocalReading(true);
+    try {
+      await readCurrentTag({ details: true }, { into: 'home' });
+    } finally {
+      setLocalReading(false);
+    }
+  }
+
   async function onOpenFile() {
     setOpening(true);
     try {
@@ -189,7 +204,7 @@ export function HomeView() {
             <div className="stack">
               {/* The guide below has its own "Read this tag" button (no second one in TagOnReader). */}
               {reader ? <TagOnReader readThis={false} /> : null}
-              <TagGuideBlock guide={guide} onRead={onRead} onTrial={startTrial} />
+              <TagGuideBlock guide={guide} onRead={onRead} onDetails={onDetails} onTrial={startTrial} />
             </div>
           </Card>
         </section>
@@ -385,7 +400,17 @@ function ManualKindActive({ kind }: { kind: TagKind }) {
   );
 }
 
-function TagGuideBlock({ guide, onRead, onTrial }: { guide: TagGuide; onRead: () => void; onTrial: () => void }) {
+function TagGuideBlock({
+  guide,
+  onRead,
+  onDetails,
+  onTrial,
+}: {
+  guide: TagGuide;
+  onRead: () => void;
+  onDetails: () => void;
+  onTrial: () => void;
+}) {
   const t = useT();
   const reader = useAppStore((s) => s.reader);
   const busyOp = useAppStore((s) => s.busyOp);
@@ -394,6 +419,9 @@ function TagGuideBlock({ guide, onRead, onTrial }: { guide: TagGuide; onRead: ()
   const lang = useAppStore((s) => s.settings.language);
   const blockText = useOpBlockText();
   const block = tagOpBlock(reader, { issueRunning, busyOp });
+  // D16: model / counter / signature need a raw session on this reader (Sony PaSoRi 4.0):
+  // only on the operator's click, never on the automatic read.
+  const details = detailsReadOffered(reader);
 
   const readButton = (label: MsgKey, primary: boolean) => (
     <div className="stack home-actions">
@@ -401,7 +429,13 @@ function TagGuideBlock({ guide, onRead, onTrial }: { guide: TagGuide; onRead: ()
         <Button variant={primary ? 'primary' : 'secondary'} size={primary ? 'lg' : 'md'} icon={ScanLine} onClick={onRead} disabled={block !== null} data-testid="home-read">
           {t(label)}
         </Button>
+        {details ? (
+          <Button icon={ScanSearch} onClick={onDetails} disabled={block !== null} data-testid="home-read-details">
+            {t('home.details')}
+          </Button>
+        ) : null}
       </div>
+      {details ? <span className="small muted">{t('home.details.hint')}</span> : null}
       {block ? <span className="small muted" data-testid="home-read-blocked">{blockText(block)}</span> : null}
     </div>
   );
@@ -666,7 +700,44 @@ function DocPanel({ opening, onOpenFile, onCloseDoc }: { opening: boolean; onOpe
       </span>,
     ]);
   }
+  // D16: what GET_VERSION / READ_CNT / READ_SIG answered (raw transports on every read,
+  // a raw-session reader on "Look closer"). Shown only when read.
+  if (s.model) {
+    items.push([
+      t('home.doc.model'),
+      <span key="model" data-testid="home-doc-model">
+        {s.model.name ? t('home.doc.modelValue', { name: s.model.name }) : t('home.doc.modelUnknown', { version: s.model.version })}
+      </span>,
+    ]);
+  }
+  if (s.locks) {
+    items.push([
+      t('home.doc.locks'),
+      <span key="locks" data-testid="home-doc-locks" data-locks={s.locks}>
+        {t(s.locks === 'set' ? 'home.doc.locksSet' : 'home.doc.locksNone')}
+      </span>,
+    ]);
+  }
+  // NTAG203: no password at all - said, so "why is there no password field" has an answer.
+  if (s.noPassword) items.push([t('home.doc.password'), <span key="pw" data-testid="home-doc-no-password">{t('home.doc.passwordNone')}</span>]);
   if (s.counter != null) items.push([t('home.doc.counter'), String(s.counter)]);
+  if (s.signature) {
+    items.push([
+      t('home.doc.signature'),
+      <span key="sig" className="stack-tight" data-testid="home-doc-signature">
+        <span className="mono">
+          {signatureGroups(s.signature).map((g, i) => (
+            <Fragment key={i}>
+              {i > 0 ? ' ' : null}
+              {/* wrap between the 4-byte groups, never inside one */}
+              <span className="home-doc-sig-group">{g}</span>
+            </Fragment>
+          ))}
+        </span>
+        <span className="small muted">{t('home.doc.signatureNote')}</span>
+      </span>,
+    ]);
+  }
   if (s.onReader !== 'not-applicable') {
     const where =
       s.onReader === 'on-reader' ? t('home.doc.onReader.on') : s.onReader === 'other-tag' ? t('home.doc.onReader.other') : t('home.doc.onReader.none');

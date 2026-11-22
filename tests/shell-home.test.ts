@@ -3,7 +3,7 @@
 // must not show "service stopped" just because no reader is plugged in, must keep
 // "tag on the reader" and "open document" apart, and global shortcuts must not
 // double-handle keys a view already handled.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { CardInfo, ReaderInfo, ReaderStatus, TagImage } from '../src/shared/types';
 import type { TagKind } from '../src/shared/tags';
 import { imageSize, specFor } from '../src/shared/tags';
@@ -11,11 +11,13 @@ import type { TagDoc } from '../src/renderer/src/store/app';
 import {
   cardTypeOf,
   deniedHelp,
+  detailsReadOffered,
   docOnReader,
   docSummary,
   errorFollowUp,
   passwordAuthSupport,
   readerProblem,
+  signatureGroups,
   statusReader,
   statusReaderTone,
   tagGuide,
@@ -29,6 +31,7 @@ import { helpContent, resolveHelpTopic, HELP_TOPICS } from '../src/renderer/src/
 import { isNotNfcDevice, needsNotNfcConfirm, readerOptions } from '../src/renderer/src/views/settings/readerOptions';
 import { translate } from '../src/renderer/src/i18n';
 import type { MsgKey } from '../src/renderer/src/i18n';
+import { errorMessage } from '../src/shared/errorMessages';
 
 // ---------------------------------------------------------------------------
 // fixtures (fictional names / UIDs)
@@ -457,5 +460,261 @@ describe('passwordAuthSupport with no tag uses activeDriver (D11)', () => {
   it('storage = no, raw transport = yes, before any tag is placed', () => {
     expect(passwordAuthSupport(pasoriActive({ cardState: 'absent', activeDriver: 'storage' }))).toBe('no');
     expect(passwordAuthSupport(pasoriActive({ cardState: 'absent', activeDriver: 'acr122' }))).toBe('yes');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D16 (2026-11-22): a storage reader that opens a raw session (Sony PaSoRi 4.0)
+// ---------------------------------------------------------------------------
+
+describe('D16: password auth and "Look closer" with a raw-session reader (Sony PaSoRi 4.0)', () => {
+  const P4: ReaderInfo = { name: 'SONY FeliCa Port/PaSoRi 4.0 0', likelyContactless: true, cardPresent: true, inUse: false, atr: null, virtual: false, rawSession: true };
+  const p4Active = (p: Partial<ReaderStatus> = {}) =>
+    status({ readers: [TOKEN, P4], activeReader: P4.name, activeReason: 'auto-card', activeDriver: 'storage', activeRawSession: true, cardState: 'absent', ...p });
+  const p4Card = (over: Partial<CardInfo> = {}): CardInfo => ({ ...card('04B2C3D4E5F601', 'NTAG213', P4.name), rawSession: true, ...over });
+  const SIG = '00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF';
+  const withExtras = () => ({ ...image('NTAG213', '04B2C3D4E5F601'), ntag: { version: '0004040201000F03', counter: 7, signature: SIG } });
+
+  it('passwordAuthSupport: a tag with rawSession, or no tag on a reader with activeRawSession = yes', () => {
+    expect(passwordAuthSupport(p4Active({ cardState: 'ready', card: p4Card() }))).toBe('yes');
+    expect(passwordAuthSupport(p4Active())).toBe('yes');
+    // a PaSoRi 3.0: still no
+    expect(passwordAuthSupport(pasoriActive({ cardState: 'ready', card: { ...card('04B2C3D4E5F601'), rawSession: false } }))).toBe('no');
+    expect(passwordAuthSupport(pasoriActive({ cardState: 'absent', activeDriver: 'storage', activeRawSession: false }))).toBe('no');
+    // 2026-11-22 review F2: a tag the session is not for (FeliCa / MIFARE / an IC card
+    // on the 4.0) does not make the READER "unable": the password is an NTAG matter,
+    // and the answer must not flip with whatever is placed (it said 'no' before).
+    expect(passwordAuthSupport(p4Active({ cardState: 'ready', card: p4Card({ kind: 'FELICA_LITE_S', rawSession: false }) }))).toBe('yes');
+    expect(passwordAuthSupport(p4Active({ cardState: 'ready', card: p4Card({ kind: 'MIFARE_CLASSIC_1K', rawSession: false }) }))).toBe('yes');
+    expect(passwordAuthSupport(p4Active({ cardState: 'unsupported', card: p4Card({ kind: null, rawSession: false }) }))).toBe('yes');
+    // ...but an NTAG the session cannot reach (e.g. a forced kind on an odd ATR) is a 'no' for that tag
+    expect(passwordAuthSupport(p4Active({ cardState: 'ready', card: p4Card({ rawSession: false }) }))).toBe('no');
+    // and a FeliCa on a 3.0 stays 'no'
+    expect(passwordAuthSupport(pasoriActive({ cardState: 'ready', card: { ...card('012E4C0011223344', 'FELICA_LITE_S'), rawSession: false } }))).toBe('no');
+    expect(deniedHelp('NTAG213', p4Active({ cardState: 'ready', card: p4Card() }), true)).toEqual({ kind: 'ntag', auth: 'yes' });
+    expect(deniedHelp('NTAG213', p4Active({ cardState: 'ready', card: p4Card({ kind: 'FELICA_LITE_S', rawSession: false }) }), true)).toEqual({ kind: 'ntag', auth: 'yes' });
+  });
+
+  it('the binary editor (and its parameter editor) offers the password on a PaSoRi 4.0, not on a 3.0', async () => {
+    const { passwordAuthUnavailable } = await import('../src/renderer/src/views/hex/model');
+    expect(passwordAuthUnavailable(p4Active({ cardState: 'ready', card: p4Card() }))).toBe(false);
+    expect(passwordAuthUnavailable(p4Active())).toBe(false);
+    expect(passwordAuthUnavailable(pasoriActive({ cardState: 'ready', card: { ...card('04B2C3D4E5F601'), rawSession: false } }))).toBe(true);
+    expect(passwordAuthUnavailable(pasoriActive({ cardState: 'absent', activeDriver: 'storage' }))).toBe(true);
+    // F2: an NTAG file open while a FeliCa lies on the 4.0 - the reader can authenticate
+    expect(passwordAuthUnavailable(p4Active({ cardState: 'ready', card: p4Card({ kind: 'FELICA_LITE_S', rawSession: false }) }))).toBe(false);
+    expect(passwordAuthUnavailable(pasoriActive({ cardState: 'ready', card: { ...card('012E4C0011223344', 'FELICA_LITE_S'), rawSession: false } }))).toBe(true);
+  });
+
+  it('F2: the batch issue check and the settings text judge the 4.0 itself, not the FeliCa / MIFARE on it', async () => {
+    const { readerAuth } = await import('../src/renderer/src/views/issue/model');
+    expect(readerAuth(p4Active({ cardState: 'ready', card: p4Card({ kind: 'FELICA_LITE_S', rawSession: false }) }))).toBe('raw');
+    expect(readerAuth(p4Active({ cardState: 'ready', card: p4Card({ kind: 'MIFARE_CLASSIC_1K', rawSession: false }) }))).toBe('raw');
+    expect(readerAuth(pasoriActive({ cardState: 'ready', card: { ...card('012E4C0011223344', 'FELICA_LITE_S'), rawSession: false } }))).toBe('storage');
+  });
+
+  it('detailsReadOffered: an NTAG with rawSession on a storage transport, on the active reader, ready', () => {
+    expect(detailsReadOffered(p4Active({ cardState: 'ready', card: p4Card() }))).toBe(true);
+    // a raw transport reads model / counter / signature on every read
+    expect(detailsReadOffered(p4Active({ cardState: 'ready', card: p4Card({ rawCommands: true, driver: 'acr122' }) }))).toBe(false);
+    // no session on this reader / not an NTAG / not ready / no tag
+    expect(detailsReadOffered(pasoriActive({ cardState: 'ready', card: card('04B2C3D4E5F601') }))).toBe(false);
+    expect(detailsReadOffered(p4Active({ cardState: 'ready', card: p4Card({ kind: 'FELICA_LITE_S' }) }))).toBe(false);
+    expect(detailsReadOffered(p4Active({ cardState: 'error', card: p4Card({ kind: null }) }))).toBe(false);
+    expect(detailsReadOffered(p4Active())).toBe(false);
+    expect(detailsReadOffered(null)).toBe(false);
+  });
+
+  it('docSummary: the model (from GET_VERSION) and the signature, only when read', () => {
+    const img = withExtras();
+    const s = docSummary(doc(img, { type: 'card', uid: img.uid }), null);
+    expect(s).toMatchObject({ model: { name: 'NTAG213', version: '0004040201000F03' }, counter: 7, signature: SIG });
+    // an answer naming no model this app knows: the hex
+    const odd = docSummary(doc({ ...img, ntag: { version: '0004040201000B03', counter: null, signature: null } }, { type: 'card', uid: img.uid }), null);
+    expect(odd).toMatchObject({ model: { name: null, version: '0004040201000B03' }, counter: null, signature: null });
+    // a storage read: nothing
+    const plain = docSummary(doc({ ...img, ntag: { version: null, counter: null, signature: null } }, { type: 'card', uid: img.uid }), null);
+    expect(plain).toMatchObject({ model: null, counter: null, signature: null });
+    expect(signatureGroups(SIG)).toEqual(['00112233', '44556677', '8899AABB', 'CCDDEEFF', '00112233', '44556677', '8899AABB', 'CCDDEEFF']);
+  });
+
+  async function renderHome(reader: ReaderStatus, home: TagDoc | null): Promise<string> {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { useAppStore } = await import('../src/renderer/src/store/app');
+    const { HomeView } = await import('../src/renderer/src/views/home/HomeView');
+    const { DEFAULT_SETTINGS } = await import('../src/shared/types');
+    const before = useAppStore.getState();
+    useAppStore.setState({
+      settings: { ...DEFAULT_SETTINGS, language: 'ja' },
+      view: 'home',
+      reader,
+      pageDocs: { ...before.pageDocs, home },
+      busyOp: null,
+      dialogs: [],
+      issue: { ...before.issue, running: false },
+    });
+    // zustand renders the INITIAL state on the server: copy the live state into it.
+    Object.assign(useAppStore.getInitialState(), useAppStore.getState());
+    try {
+      return renderToStaticMarkup(createElement(HomeView));
+    } finally {
+      useAppStore.setState({ reader: null, pageDocs: { ...before.pageDocs, home: null } });
+    }
+  }
+
+  it('home: "Look closer" next to the read button on a PaSoRi 4.0 only', async () => {
+    const p4 = await renderHome(p4Active({ cardState: 'ready', card: p4Card() }), null);
+    expect(p4).toContain('data-testid="home-read"');
+    expect(p4).toContain('data-testid="home-read-details"');
+    expect(p4).toContain(ja('home.details'));
+    const p3 = await renderHome(pasoriActive({ cardState: 'ready', card: card('04B2C3D4E5F601') }), null);
+    expect(p3).toContain('data-testid="home-read"');
+    expect(p3).not.toContain('data-testid="home-read-details"');
+  });
+
+  it('F7: pressing "Look closer" reads with the details into the document of the home screen (D15)', async () => {
+    // The SSR test above only sees that the button is there. Here its onClick runs:
+    // Button is wrapped to keep the handlers it was rendered with, and the fake bridge
+    // records readTag. Dropping `details` (a plain storage read: no model / signature)
+    // or `{ into: 'home' }` (the default 'hex': the discard question, then the binary
+    // editor's document replaced - D15) fails this test.
+    const handlers: Record<string, () => unknown> = {};
+    vi.resetModules();
+    vi.doMock('../src/renderer/src/components/ui', async () => {
+      const actual = await vi.importActual<typeof import('../src/renderer/src/components/ui')>('../src/renderer/src/components/ui');
+      const { createElement } = await import('react');
+      return {
+        ...actual,
+        Button: (p: Record<string, unknown>) => {
+          const id = p['data-testid'];
+          if (typeof id === 'string' && typeof p.onClick === 'function') handlers[id] = p.onClick as () => unknown;
+          return createElement(actual.Button, p as never);
+        },
+      };
+    });
+    const read = image('NTAG213', '04B2C3D4E5F601');
+    const readTagCalls: unknown[][] = [];
+    const g = globalThis as unknown as { window?: unknown };
+    const windowBefore = g.window;
+    const { INVOKE_CHANNELS } = await import('../src/shared/api');
+    const bridge: Record<string, unknown> = { onSettings: () => () => {}, onReaderStatus: () => () => {}, onIssueEvent: () => () => {} };
+    for (const name of Object.keys(INVOKE_CHANNELS)) {
+      bridge[name] = async (...args: unknown[]) => {
+        if (name === 'readTag') readTagCalls.push(args);
+        return { ok: true, value: name === 'readTag' ? { ...read, ntag: { version: '0004040201000F03', counter: null, signature: SIG } } : undefined };
+      };
+    }
+    g.window = { nfcBridge: bridge };
+    try {
+      const { createElement } = await import('react');
+      const { renderToStaticMarkup } = await import('react-dom/server');
+      const { useAppStore } = await import('../src/renderer/src/store/app');
+      const { HomeView } = await import('../src/renderer/src/views/home/HomeView');
+      const { DEFAULT_SETTINGS } = await import('../src/shared/types');
+      // The binary editor has another tag open, with an unsaved edit.
+      const st = useAppStore.getState();
+      st.openImage(image('NTAG213', '04AAAAAAAAAAAA'), { type: 'card', uid: '04AAAAAAAAAAAA' });
+      const edited = new Uint8Array(useAppStore.getState().doc!.image.data);
+      edited[16] = 0x42;
+      useAppStore.getState().editDocData(edited);
+      const hexDoc = useAppStore.getState().doc;
+      useAppStore.setState({
+        settings: { ...DEFAULT_SETTINGS, language: 'ja', sound: false },
+        view: 'home',
+        reader: p4Active({ cardState: 'ready', card: p4Card() }),
+        busyOp: null,
+        dialogs: [],
+      });
+      Object.assign(useAppStore.getInitialState(), useAppStore.getState());
+      renderToStaticMarkup(createElement(HomeView));
+      expect(typeof handlers['home-read-details']).toBe('function');
+
+      await handlers['home-read-details']();
+      expect(readTagCalls).toEqual([[{ details: true }]]);
+      const after = useAppStore.getState();
+      expect(after.pageDocs.home?.image.uid).toBe(read.uid);
+      expect(after.pageDocs.home?.image.ntag?.version).toBe('0004040201000F03');
+      expect(after.doc, 'the document of the binary editor is not touched').toBe(hexDoc);
+      expect(after.dialogs, 'no "discard unsaved changes?" for a read into home').toEqual([]);
+    } finally {
+      vi.doUnmock('../src/renderer/src/components/ui');
+      vi.resetModules();
+      g.window = windowBefore;
+    }
+  });
+
+  it('home: the document shows the model and the signature (not verified) when they were read', async () => {
+    const img = withExtras();
+    const html = await renderHome(p4Active({ cardState: 'ready', card: p4Card() }), doc(img, { type: 'card', uid: img.uid }));
+    expect(html).toContain('data-testid="home-doc-model"');
+    expect(html).toContain(ja('home.doc.modelValue', { name: 'NTAG213' }));
+    expect(html).toContain('data-testid="home-doc-signature"');
+    // 4-byte groups that never break inside (2026-11-22 on the real screen: "23F971B / B")
+    expect(html).toContain('<span class="home-doc-sig-group">00112233</span> <span class="home-doc-sig-group">44556677</span>');
+    expect(html).toContain(ja('home.doc.signatureNote'));
+    const plainImg = { ...img, ntag: { version: null, counter: null, signature: null } };
+    const plain = await renderHome(p4Active({ cardState: 'ready', card: p4Card() }), doc(plainImg, { type: 'card', uid: img.uid }));
+    expect(plain).toContain('data-testid="home-doc-body"');
+    expect(plain).not.toContain('data-testid="home-doc-model"');
+    expect(plain).not.toContain('data-testid="home-doc-signature"');
+  });
+
+  it('settings: the transport of a PaSoRi 4.0 says when raw commands are used (with and without a tag)', async () => {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { useAppStore } = await import('../src/renderer/src/store/app');
+    const { SettingsView } = await import('../src/renderer/src/views/settings/SettingsView');
+    const { DEFAULT_SETTINGS } = await import('../src/shared/types');
+    const render = (reader: ReaderStatus) => {
+      useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, language: 'ja' }, view: 'settings', reader });
+      Object.assign(useAppStore.getInitialState(), useAppStore.getState());
+      return renderToStaticMarkup(createElement(SettingsView));
+    };
+    try {
+      expect(render(p4Active({ cardState: 'ready', card: p4Card() }))).toContain(ja('settings.resolved.storageRawSession'));
+      expect(render(p4Active())).toContain(ja('settings.resolved.storageRawSession'));
+      const p3 = render(pasoriActive({ cardState: 'ready', card: card('04B2C3D4E5F601') }));
+      expect(p3).toContain(ja('settings.resolved.storage'));
+      expect(p3).not.toContain(ja('settings.resolved.storageRawSession'));
+      // F2: a FeliCa on the 4.0 does not turn the reader's description into "storage only"
+      const felica = render(p4Active({ cardState: 'ready', card: p4Card({ kind: 'FELICA_LITE_S', rawSession: false }) }));
+      expect(felica).toContain(ja('settings.resolved.storageRawSession'));
+    } finally {
+      useAppStore.setState({ reader: null, view: 'home' });
+    }
+  });
+
+  it('the texts tell the PaSoRi 3.0 (storage only) from the 4.0 (raw session), in both languages', () => {
+    for (const lang of ['ja', 'en'] as const) {
+      const tr = (k: MsgKey) => translate(lang, k);
+      expect(tr('settings.driver.hint')).toMatch(/PaSoRi 4\.0/);
+      expect(tr('settings.driver.hint')).toMatch(/3\.0/);
+      expect(tr('settings.resolved.storageRawSession')).toMatch(/PaSoRi 4\.0/);
+      expect(tr('home.doc.deniedHint.ntagStorage')).toMatch(/PaSoRi 3\.0/);
+      expect(errorMessage('READER_NO_AUTH', lang)).toMatch(/PaSoRi 3\.0/);
+      expect(errorMessage('READER_NO_AUTH', lang)).toMatch(/PaSoRi 4\.0/);
+    }
+  });
+
+  it('F1: "protected, type unknown" never says a PaSoRi 4.0 reads it with the password', () => {
+    // Shown when the identification could not read the CC (ACCESS_DENIED): the 4.0
+    // identifies over storage too, and its session cannot read page 0 then.
+    for (const lang of ['ja', 'en'] as const) {
+      const text = translate(lang, 'home.error.protectedHint');
+      expect(text).not.toMatch(/PaSoRi 4\.0 (や|or)/);
+      expect(text).toMatch(/PaSoRi[^。.]*(3\.0・4\.0|3\.0 or 4\.0)/);
+      expect(text).toMatch(/ACR122U/);
+      expect(translate(lang, 'flags.ntag.ccProtected', { n: 3 })).toMatch(/3\.0・4\.0|3\.0 or 4\.0/);
+    }
+  });
+
+  it('F1: the parameter editor warns when read protection reaches the CC page', async () => {
+    const { ntagCcReadProtected } = await import('../src/renderer/src/views/hex/model');
+    expect(ntagCcReadProtected('NTAG213', true, 3)).toBe(true);
+    expect(ntagCcReadProtected('NTAG213', true, 0)).toBe(true);
+    expect(ntagCcReadProtected('NTAG213', true, 4)).toBe(false);
+    expect(ntagCcReadProtected('NTAG213', false, 3)).toBe(false); // write protection only: the CC still reads
+    expect(ntagCcReadProtected('MIFARE_CLASSIC_1K', true, 3)).toBe(false);
   });
 });

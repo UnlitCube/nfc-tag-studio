@@ -34,6 +34,7 @@ import {
   Database,
   FileText,
   FileUp,
+  FolderOpen,
   Hand,
   Hash,
   History,
@@ -44,6 +45,7 @@ import {
   PowerOff,
   Radio,
   RotateCcw,
+  Save,
   ScanLine,
   SkipForward,
   Square,
@@ -65,10 +67,19 @@ import type {
 import type { DataSchema, IssueContext } from '@shared/schema/types';
 import type { NdefRecordDraft } from '@shared/ndef/types';
 import type { TagKind } from '@shared/tags';
-import { TAG_KINDS, isMifare, isNtag, specFor } from '@shared/tags';
+import { TAG_KINDS, isMifare, isNtag, isNtag203, specFor } from '@shared/tags';
 import { FILE_FILTERS } from '@shared/api';
 import { errorMessage } from '@shared/errorMessages';
 import { expandDraft, parseCsv, renderValues } from '@shared/schema';
+import {
+  newTemplateId,
+  parseIssueTemplateFile,
+  serializeIssueTemplate,
+  templateCsvColumns,
+  templateFromJob,
+  unknownPlaceholders,
+  type IssueTemplateFile,
+} from '@shared/issue';
 import {
   Badge,
   Button,
@@ -91,6 +102,7 @@ import { api } from '../../lib/api';
 import { useViewActive } from '../../lib/viewActive';
 import { formatDateTime, formatUid, kindLabel, newId } from '../../lib/format';
 import {
+  ambiguousKeyLabels,
   duplicatePlan,
   errorAdvice,
   findBadRows,
@@ -99,6 +111,7 @@ import {
   issueResult,
   issueSoundOn,
   jobStamp,
+  keysForTemplate,
   ntagPasswordsMatch,
   parseIntInput,
   phaseTone,
@@ -112,9 +125,13 @@ import {
   stopCauseKind,
   stopCauseMessage,
   summarizeDraft,
+  templateFileName,
+  templateHasSecret,
+  templateKeyLabels,
+  templateSaveBlock,
   validNtagSecret,
 } from './model';
-import type { ErrorAdvice, IssuePhase, IssueShownResult, RowProblem, StartCheck, StartCheckCode } from './model';
+import type { ErrorAdvice, IssuePhase, IssueShownResult, RowProblem, StartCheck, StartCheckCode, TemplateSaveBlock } from './model';
 import './issue.css';
 
 type TemplateType = 'schema' | 'ndef' | 'image';
@@ -156,6 +173,26 @@ const OUTCOME_ICON: Record<IssueShownResult['outcome'], LucideIcon> = {
   ok: BadgeCheck,
   skipped: SkipForward,
   error: CircleX,
+};
+
+const SAVE_BLOCK_KEY: Record<TemplateSaveBlock, MsgKey> = {
+  image: 'issue.tplfile.block.image',
+  protect: 'issue.tplfile.block.protect',
+  'not-ready': 'issue.tplfile.block.not-ready',
+  'bad-seq': 'issue.tplfile.block.bad-seq',
+  'bad-placeholder': 'issue.tplfile.block.bad-placeholder',
+  'ambiguous-key': 'issue.tplfile.block.ambiguous-key',
+};
+
+const TEMPLATE_ERROR_KEY: Record<string, MsgKey> = {
+  'not-json': 'issue.tplfile.error.not-json',
+  format: 'issue.tplfile.error.format',
+  version: 'issue.tplfile.error.version',
+  invalid: 'issue.tplfile.error.invalid',
+  'ntag-protect': 'issue.tplfile.error.ntag-protect',
+  image: 'issue.tplfile.error.image',
+  rows: 'issue.tplfile.error.rows',
+  schema: 'issue.tplfile.error.schema',
 };
 
 const CHECK_KEY: Record<StartCheckCode, MsgKey> = {
@@ -254,6 +291,7 @@ export function IssueView() {
   const handoff = useAppStore((s) => s.handoff);
   const takeHandoff = useAppStore((s) => s.takeHandoff);
   const setView = useAppStore((s) => s.setView);
+  const toast = useAppStore((s) => s.toast);
   const toastError = useAppStore((s) => s.toastError);
   const confirm = useAppStore((s) => s.confirm);
 
@@ -287,12 +325,23 @@ export function IssueView() {
   const [selectedKeyIds, setSelectedKeyIds] = useState<string[]>([]);
   const keysTouched = useRef(false);
 
+  // design-cli §5.2: the template file this form was opened from / saved to. Its id is
+  // the job id of "Issue with the template" (the numbers continue, also the command's).
+  const [openedTemplate, setOpenedTemplate] = useState<{ id: string; name: string; fileName: string } | null>(null);
+  /** The data schema an opened template carries (it may not be among the saved schemas). */
+  const [templateSchema, setTemplateSchema] = useState<DataSchema | null>(null);
+  const [templateKeysMissing, setTemplateKeysMissing] = useState<string[]>([]);
+
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   /** Tags issued by earlier runs of a job (job id -> count), for "resume" totals and the remaining limit. */
   const carried = useRef<Record<string, number>>({});
 
-  const schema = useMemo(() => schemas.find((s) => s.id === schemaId) ?? null, [schemas, schemaId]);
+  const schemaPool = useMemo(
+    () => (templateSchema ? [templateSchema, ...schemas.filter((s) => s.id !== templateSchema.id)] : schemas),
+    [schemas, templateSchema],
+  );
+  const schema = useMemo(() => schemaPool.find((s) => s.id === schemaId) ?? null, [schemaPool, schemaId]);
 
   // The last finished run: the store keeps it (issueLastRun). Until the store has
   // one, fall back to the engine's 'stopped' event itself, so the reason, the
@@ -332,6 +381,7 @@ export function IssueView() {
   // when this view is shown (keep-alive: not on mount).
   useEffect(() => {
     if (!active || !handoff) return;
+    if (handoff.kind === 'issue-schema' || handoff.kind === 'issue-ndef' || handoff.kind === 'issue-image') setOpenedTemplate(null);
     if (handoff.kind === 'issue-schema') {
       const hs = takeHandoff('issue-schema');
       if (hs) {
@@ -362,8 +412,8 @@ export function IssueView() {
 
   // Default the schema selection to the first available one.
   useEffect(() => {
-    if (template === 'schema' && !schemaId && schemas.length > 0) setSchemaId(schemas[0].id);
-  }, [template, schemaId, schemas]);
+    if (template === 'schema' && !schemaId && schemaPool.length > 0) setSchemaId(schemaPool[0].id);
+  }, [template, schemaId, schemaPool]);
 
   // Reset the stop button once the run has ended. "Stop and turn the virtual
   // reader off" (R-ISSUE-6) turns it off only after the run has really ended,
@@ -425,14 +475,19 @@ export function IssueView() {
     if (!imageSource || !dup) return null;
     return { type: 'image', kind: imageSource.kind, data: imageSource.data, units: dup.units, sourceUid: imageSource.uid };
   }, [template, schema, inputs, ndefRecords, imageSource, dup]);
+  /** CSV columns the template reads: schema csv fields, or {{csv:...}} in NDEF records (src/shared/issue). */
+  const checkColumns = tpl ? templateCsvColumns(tpl) : csvColumns;
 
   // ---- resume (ISSUE-3/7) ----
-  const plan = resumePlan(lastRun, {
+  const lastPlan = resumePlan(lastRun, {
     carried: lastRun?.job ? (carried.current[lastRun.job.id] ?? 0) : 0,
     limit: limitOk ? limitParsed : null,
     rowCount: csv ? csv.rows.length : null,
     rowStart: freshRowStart ?? 0,
   });
+  // An opened template issues under its own id: the last run of another job is not "resume" here.
+  const plan = openedTemplate && lastPlan && lastPlan.id !== openedTemplate.id ? null : lastPlan;
+  const showLastRun = !!lastRun && (!openedTemplate || lastRun.job?.id === openedTemplate.id);
 
   // ---- checks before starting (ISSUE-4/5/10) ----
   const effectiveProtect = advanced && protectOn && isNtag(effKind);
@@ -471,7 +526,7 @@ export function IssueView() {
       limitOk,
       csv: csv ? { header: csv.header, rowCount: csv.rows.length } : null,
       rowStart,
-      csvColumns,
+      csvColumns: checkColumns,
       badRows,
       mifareKeys: selectedKeyIds.length,
       badPassword,
@@ -481,6 +536,23 @@ export function IssueView() {
       sourceUid: template === 'image' ? (imageSource?.uid ?? null) : null,
     });
   }
+  // A file that could not be opened again is never written (2026-11-22 review).
+  const saveBadPlaceholders = tpl && tpl.type === 'ndef' ? unknownPlaceholders(tpl.records) : [];
+  const saveAmbiguousKeys = isMifare(effKind) ? ambiguousKeyLabels(keys, selectedKeyIds) : [];
+  const saveBlock = templateSaveBlock({
+    template,
+    templateReady: !!tpl,
+    protect: effectiveProtect,
+    seqOk,
+    badPlaceholders: saveBadPlaceholders,
+    ambiguousKeyLabels: saveAmbiguousKeys,
+  });
+  const saveBlockText = saveBlock
+    ? t(SAVE_BLOCK_KEY[saveBlock], {
+        labels: saveAmbiguousKeys.join(', '),
+        tokens: saveBadPlaceholders.map((x) => `{{${x}}}`).join(', '),
+      })
+    : null;
   const checksFresh = checksFor(freshRowStart, badRowsFresh);
   const checksResume = plan ? checksFor(plan.rowIndex, badRowsResume) : null;
   const checks = checksResume ?? checksFresh;
@@ -602,6 +674,125 @@ export function IssueView() {
     );
   }
 
+  /** "Issue with the template": the template's id as the job id, so the numbers continue (design-cli §5.2). */
+  async function onStartTemplate() {
+    if (!openedTemplate || !tpl || start === null || step === null || freshRowStart === null || freshBlocked) return;
+    await launch(
+      {
+        id: openedTemplate.id,
+        name: name.trim() || openedTemplate.name,
+        kind: effKind,
+        template: tpl,
+        sequence: { start, step, next: start },
+        rows: csv ? csv.rows : null,
+        rowIndex: csv ? freshRowStart : 0,
+        options: options(),
+        limit: limitOk ? limitParsed : null,
+      },
+      0,
+    );
+  }
+
+  /** Fill the form from a template file (never a password: the file cannot hold one). */
+  function applyTemplateFile(file: IssueTemplateFile, fileName: string) {
+    if (file.template.type === 'schema') {
+      setTemplate('schema');
+      setTemplateSchema(file.template.schema);
+      setSchemaId(file.template.schema.id);
+      setInputs({ ...file.template.inputs });
+    } else {
+      setTemplate('ndef');
+      setNdefRecords(file.template.records.map((r) => ({ ...r })));
+    }
+    kindTouched.current = true;
+    setKindState(file.kind);
+    setName(file.name);
+    setStartStr(String(file.sequence.start));
+    setStepStr(String(file.sequence.step));
+    setLimitStr('');
+    setVerify(file.options.verify);
+    setSkipDup(file.options.skipDuplicateUid);
+    setRequireBlank(file.options.requireBlank);
+    setProtectOn(false);
+    setNtagPwd('');
+    setNtagPwdConfirm('');
+    setNtagPack('');
+    if (isMifare(file.kind)) {
+      const k = keysForTemplate(keys, file.mifare?.keyLabels ?? []);
+      keysTouched.current = true;
+      setSelectedKeyIds(k.ids);
+      setTemplateKeysMissing(k.missing);
+    } else {
+      setTemplateKeysMissing([]);
+    }
+    setOpenedTemplate({ id: file.id, name: file.name, fileName });
+  }
+
+  async function onOpenTemplate() {
+    try {
+      const picked = await api.openFile({
+        title: t('issue.tplfile.open.title'),
+        filters: [{ name: t('issue.tplfile.filter'), extensions: [...FILE_FILTERS.issueTemplate.extensions] }],
+      });
+      if (!picked) return;
+      const parsed = parseIssueTemplateFile(picked.bytes);
+      if (!parsed.ok) {
+        const key = TEMPLATE_ERROR_KEY[parsed.error.reason] ?? 'issue.tplfile.error.not-json';
+        toast({ tone: 'danger', title: t('issue.tplfile.error.title'), detail: t(key, { path: parsed.error.path ?? '-' }), technical: parsed.error.message });
+        return;
+      }
+      applyTemplateFile(parsed.file, picked.name);
+    } catch (err) {
+      toastError(err);
+    }
+  }
+
+  async function onSaveTemplate() {
+    if (saveBlock || !tpl || start === null || step === null) return;
+    if (templateHasSecret(tpl)) {
+      const ok = await confirm({
+        title: t('issue.tplfile.secret.title'),
+        message: t('issue.tplfile.secret.msg'),
+        tone: 'warn',
+        confirmLabel: t('issue.tplfile.secret.confirm'),
+      });
+      if (!ok) return;
+    }
+    try {
+      const id = openedTemplate?.id ?? newTemplateId();
+      const jobName = name.trim() || t('issue.name.default', { stamp: jobStamp(new Date()) });
+      const info = await api.getAppInfo().catch(() => null);
+      const job: IssueJob = {
+        id,
+        name: jobName,
+        kind: effKind,
+        template: tpl,
+        sequence: { start, step, next: start },
+        rows: null, // never the rows (personal data): only the column names
+        rowIndex: 0,
+        options: { ...options(), ntagProtect: null },
+        limit: null,
+      };
+      const file = templateFromJob(job, {
+        id,
+        savedAt: new Date().toISOString(),
+        appVersion: info?.version ?? '',
+        keyLabels: isMifare(effKind) ? templateKeyLabels(keys, selectedKeyIds) : [],
+        csvColumns: csv ? checkColumns : null,
+      });
+      const res = await api.saveFile({
+        title: t('issue.tplfile.save.title'),
+        defaultName: templateFileName(jobName),
+        filters: [{ name: t('issue.tplfile.filter'), extensions: [...FILE_FILTERS.issueTemplate.extensions] }],
+        bytes: serializeIssueTemplate(file),
+      });
+      // No toast (D13): the card shows the template it is now tied to.
+      if (res) setOpenedTemplate({ id, name: jobName, fileName: res.name });
+    } catch (err) {
+      toastError(err);
+    }
+  }
+
   function onStop() {
     setStopping(true);
     api.stopIssue().catch((err) => {
@@ -692,7 +883,7 @@ export function IssueView() {
           {checkText(t, blocks[0], schemas.length === 0)}
         </span>
       ) : null}
-      {plan ? (
+      {plan || openedTemplate ? (
         <Button
           icon={RotateCcw}
           onClick={() => void onStartFresh({ askRestart: true })}
@@ -706,6 +897,17 @@ export function IssueView() {
       {plan ? (
         <Button variant="primary" icon={Play} onClick={() => void onResume()} disabled={primaryBlocked} loading={starting} data-testid="issue-resume">
           {t('issue.resume')}
+        </Button>
+      ) : openedTemplate ? (
+        <Button
+          variant="primary"
+          icon={Play}
+          onClick={() => void onStartTemplate()}
+          disabled={primaryBlocked}
+          loading={starting}
+          data-testid="issue-template-start"
+        >
+          {t('issue.tplfile.start')}
         </Button>
       ) : (
         <Button
@@ -728,7 +930,7 @@ export function IssueView() {
         <PageHeader title={t('issue.title')} subtitle={t('issue.subtitle')} helpTopic="issue" actions={headerActions} />
 
         <div className="stack-lg">
-          {lastRun ? <LastRunCallout lastRun={lastRun} plan={plan} cause={stopCauseMessage(lastRun, recent)} lang={lang} /> : null}
+          {lastRun && showLastRun ? <LastRunCallout lastRun={lastRun} plan={plan} cause={stopCauseMessage(lastRun, recent)} lang={lang} /> : null}
 
           <IssueReaderLine running={false} />
 
@@ -769,12 +971,51 @@ export function IssueView() {
 
           <Callout tone="info" title={t('issue.uidNotice')} />
 
-          <Card title={t('issue.template')} icon={Wand2}>
+          <Card
+            title={t('issue.template')}
+            icon={Wand2}
+            actions={
+              <>
+                <Button size="sm" variant="ghost" icon={FolderOpen} onClick={() => void onOpenTemplate()} data-testid="issue-template-open">
+                  {t('issue.tplfile.open')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={Save}
+                  onClick={() => void onSaveTemplate()}
+                  disabled={saveBlock !== null}
+                  title={saveBlockText ?? t('issue.tplfile.hint')}
+                  data-testid="issue-template-save"
+                >
+                  {t('issue.tplfile.save')}
+                </Button>
+              </>
+            }
+          >
             <div className="stack">
+              {openedTemplate ? (
+                <Callout tone="info" title={t('issue.tplfile.opened', { name: openedTemplate.name, file: openedTemplate.fileName })}>
+                  <div className="row-between">
+                    <span className="small">{t('issue.tplfile.opened.hint')}</span>
+                    <Button size="sm" variant="ghost" onClick={() => setOpenedTemplate(null)} data-testid="issue-template-close">
+                      {t('issue.tplfile.close')}
+                    </Button>
+                  </div>
+                </Callout>
+              ) : null}
+              {openedTemplate && templateKeysMissing.length > 0 ? (
+                <Callout tone="warn">{t('issue.tplfile.keysMissing', { labels: templateKeysMissing.join(', ') })}</Callout>
+              ) : null}
+              {saveBlock === 'protect' || saveBlock === 'image' || saveBlock === 'bad-placeholder' || saveBlock === 'ambiguous-key' ? (
+                <div className="field-hint" data-testid="issue-template-save-reason">
+                  {saveBlockText}
+                </div>
+              ) : null}
               <Tabs items={templateItems} value={template} onChange={(v) => setTemplate(v)} />
               {template === 'schema' ? (
                 <SchemaConfig
-                  schemas={schemas}
+                  schemas={schemaPool}
                   schema={schema}
                   schemaId={schemaId}
                   onSelect={setSchemaId}
@@ -959,6 +1200,11 @@ export function IssueView() {
                       ) : null}
                     </div>
                   ) : null}
+                </div>
+              ) : isNtag203(effKind) ? (
+                // NTAG203 (2026-11-22): no password pages - say so instead of hiding the option silently.
+                <div className="field-hint" data-testid="issue-ntag203-noprotect">
+                  {t('issue.opt.ntag203NoProtect')}
                 </div>
               ) : null}
 

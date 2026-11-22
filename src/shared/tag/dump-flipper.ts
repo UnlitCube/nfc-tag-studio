@@ -1,10 +1,13 @@
-// Flipper Zero ".nfc" text format (NTAG213/215/216 and MIFARE Classic 1K/4K).
+// Flipper Zero ".nfc" text format (NTAG203/213/215/216 and MIFARE Classic 1K/4K).
 // Compatible with Flipper "Filetype: Flipper NFC device" Version 4 for the fields
 // that carry the memory image (Device type, UID, NTAG/Mifare type, Page/Block
 // lines). Pure TypeScript: no Node, no DOM.
+// NTAG203 (2026-11-22): "NTAG/Ultralight type: NTAG203", 42 pages. It has no
+// GET_VERSION, signature or NFC counter, so the export writes zeros for those and
+// the import does not fill TagImage.ntag (its 16-bit counter is page 41, in the pages).
 
 import { bytesToHex, hexToBytes } from '../hex';
-import { type TagKind, isNtag, specFor } from '../tags';
+import { type TagKind, isNtag, isType2, specFor } from '../tags';
 import type { TagImage, UnitStatus } from '../types';
 import { extractUid, extractUidBytes } from './_util';
 import { unitBytes } from './image';
@@ -13,24 +16,28 @@ function hexSp(bytes: Uint8Array): string {
   return bytesToHex(bytes, ' ');
 }
 
-/** Standard GET_VERSION response per NTAG kind. */
+/** Standard GET_VERSION response per NTAG kind (zeros for the NTAG203: it has no GET_VERSION). */
 function defaultVersion(kind: TagKind): Uint8Array {
+  if (!isNtag(kind)) return new Uint8Array(8);
   const storage = kind === 'NTAG213' ? 0x0f : kind === 'NTAG215' ? 0x11 : 0x13;
   return Uint8Array.from([0x00, 0x04, 0x04, 0x02, 0x01, 0x00, storage, 0x03]);
 }
 
+const FLIPPER_NTAG_TYPES: readonly TagKind[] = ['NTAG203', 'NTAG213', 'NTAG215', 'NTAG216'];
+
 function kindByPageCount(pages: number): TagKind | null {
+  if (pages === 42) return 'NTAG203';
   if (pages === 45) return 'NTAG213';
   if (pages === 135) return 'NTAG215';
   if (pages === 231) return 'NTAG216';
   return null;
 }
 
-/** Flipper Zero ".nfc" text (NTAG213/215/216 and MIFARE Classic 1K/4K). */
+/** Flipper Zero ".nfc" text (NTAG203/213/215/216 and MIFARE Classic 1K/4K). */
 export function exportFlipper(img: TagImage): string {
   const spec = specFor(img.kind);
   const lines: string[] = ['Filetype: Flipper NFC device', 'Version: 4'];
-  if (isNtag(img.kind)) {
+  if (isType2(img.kind)) {
     lines.push('Device type: NTAG/Ultralight');
     lines.push(`UID: ${hexSp(extractUidBytes(img.kind, img.data))}`);
     lines.push('ATQA: 00 44');
@@ -90,8 +97,8 @@ export function importFlipper(text: string): TagImage {
   let kind: TagKind | null = null;
   const ntagType = meta.get('NTAG/Ultralight type');
   const mfType = meta.get('Mifare Classic type');
-  if (ntagType && (ntagType === 'NTAG213' || ntagType === 'NTAG215' || ntagType === 'NTAG216')) {
-    kind = ntagType;
+  if (ntagType && (FLIPPER_NTAG_TYPES as readonly string[]).includes(ntagType)) {
+    kind = ntagType as TagKind;
   } else if (mfType) {
     kind = mfType === '1K' ? 'MIFARE_CLASSIC_1K' : mfType === '4K' ? 'MIFARE_CLASSIC_4K' : null;
   }
@@ -104,7 +111,7 @@ export function importFlipper(text: string): TagImage {
   const spec = specFor(kind);
   const data = new Uint8Array(spec.unitCount * spec.unitSize);
   const unitStatus = new Array(spec.unitCount).fill('unread') as UnitStatus[];
-  const src = isNtag(kind) ? pages : blocks;
+  const src = isType2(kind) ? pages : blocks;
   for (const [u, bytes] of src) {
     if (u >= 0 && u < spec.unitCount) {
       data.set(bytes.slice(0, spec.unitSize), u * spec.unitSize);

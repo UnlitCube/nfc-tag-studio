@@ -1,5 +1,5 @@
 // HW: the erase screen and the D14 "back to the start" on a REAL reader and a REAL
-// NTAG (2026-11-14: Sony PaSoRi + a sacrificial NTAG213). Opt-in, see launch-hw.ts:
+// NTAG (2026-11-14: Sony PaSoRi + a sacrificial NTAG213; NTAG203 too since 2026-11-22). Opt-in, see launch-hw.ts:
 //   NFCTS_HW_WRITE_UID=<UID of the sacrificial tag> npm run hw:write
 //
 // Through the screens: the NDEF editor takes the auto-read tag over -> "Cancel"
@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from '@playwright/test';
-import { isNtag, ntagPages, specFor } from '../../src/shared/tags';
+import { isType2, specFor, type2Layout, type TagKind } from '../../src/shared/tags';
 import type { ReaderStatus } from '../../src/shared/types';
 import { initializeImage } from '../../src/renderer/src/views/hex/model';
 import { bridge, confirmTarget, containsUtf8, dialog, formatUid, nav, pageBytes, view } from '../e2e/helpers';
@@ -46,7 +46,7 @@ async function readReal(hw: HwApp): Promise<Img> {
 async function writeUser(hw: HwApp, writes: { unit: number; bytes: number[] }[]): Promise<void> {
   await assertSameTag(hw);
   const spec = specFor(hw.kind);
-  const last = ntagPages(hw.kind).userLast;
+  const last = type2Layout(hw.kind).userLast;
   for (const w of writes) {
     if (w.unit < spec.userStartUnit || w.unit > last || w.bytes.length !== spec.unitSize) {
       throw new Error(`[SAFETY] ユーザー領域の外（ページ ${w.unit}）には書かない`);
@@ -73,9 +73,9 @@ async function confirmWrite(hw: HwApp, title: string, okText?: string): Promise<
 }
 
 /** Pages outside the user memory (UID / lock / CC and the configuration pages) are what they were. */
-function expectOutsideUserUnchanged(kind: Parameters<typeof ntagPages>[0], a: number[], b: number[], where: string): void {
+function expectOutsideUserUnchanged(kind: TagKind, a: number[], b: number[], where: string): void {
   const first = specFor(kind).userStartUnit;
-  const last = ntagPages(kind).userLast;
+  const last = type2Layout(kind).userLast;
   const units = a.length / 4;
   for (let p = 0; p < units; p++) {
     if (p >= first && p <= last) continue;
@@ -86,9 +86,11 @@ function expectOutsideUserUnchanged(kind: Parameters<typeof ntagPages>[0], a: nu
 test('HW 実機の NTAG: キャンセルで入口に戻り読み直さない・消去（NDEF を空に・データ領域をすべて）→ 元に戻す', async ({ hw }) => {
   test.setTimeout(240_000);
   const { page } = hw;
-  expect(isNtag(hw.kind), `NTAG だけが対象（置かれているのは ${hw.kind}）`).toBe(true);
+  // NTAG21x and NTAG203 (2026-11-22): the same screens (NFC Forum Type 2). NTAG203: the lock pages,
+  // the CC and the counter (page 41) are outside the user memory and must not change either.
+  test.skip(!isType2(hw.kind), `NTAG（NTAG213/215/216・NTAG203）だけが対象（置かれているのは ${hw.kind}）`);
   const userFirst = specFor(hw.kind).userStartUnit;
-  const userLast = ntagPages(hw.kind).userLast;
+  const userLast = type2Layout(hw.kind).userLast;
   const timings: Record<string, number> = {};
   /** Records on the tag before the URL is added (the sacrificial tag may already hold some). */
   let recordsBefore = 0;

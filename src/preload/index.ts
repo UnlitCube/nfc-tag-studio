@@ -30,6 +30,8 @@ const bridge = {
   onSettings: subscriber(PUSH_CHANNELS.settings),
   onReaderStatus: subscriber(PUSH_CHANNELS.readerStatus),
   onIssueEvent: subscriber(PUSH_CHANNELS.issueEvent),
+  // A request of an `nfcts` command run by this window (design-cli-delta 変更 C.3).
+  onExternalOp: subscriber(PUSH_CHANNELS.externalOp),
 } as unknown as BridgeApi;
 
 contextBridge.exposeInMainWorld('nfcBridge', bridge);

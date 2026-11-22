@@ -11,6 +11,11 @@
 //            they are already factory cannot be known.
 //   MIFARE   data blocks 00 and every sector trailer = FFFFFFFFFFFF FF0780 69
 //            FFFFFFFFFFFF (always written: key A reads back as 00).
+//   NTAG203  user memory only (pages 4-39: Lock Control TLV 01 03 A0 10 44 + empty
+//            NDEF). Its CC (page 3, one-time), static / dynamic lock (pages 2 and
+//            40, one-way) and the one-way counter (page 41) are never written: each
+//            that is not factory is listed with the reason. It has no configuration
+//            or password pages, so nothing is "always written" (2026-11-22).
 //   FeliCa   S_PAD0..13 and REG 00, MC = FF FF FF 01 07 00.. except the protection
 //   Lite-S   masks MC[6:12] (write protection cannot be undone; read protection is
 //            left to the card's own tools).
@@ -28,12 +33,14 @@ import {
   isFelica,
   isMifare,
   isNtag,
+  isNtag203,
   mifareSectorBlockCount,
   mifareSectorCount,
   mifareSectorFirstBlock,
   mifareTrailerBlock,
   ntagPages,
   specFor,
+  type2Layout,
 } from '@shared/tags';
 import type { TagImage, UnitWrite } from '@shared/types';
 
@@ -48,6 +55,10 @@ export type FactoryIssue =
   | { code: 'cfg-lock' }
   /** NTAG CC has bits the factory CC does not (one-time programmable: cannot go back). */
   | { code: 'cc-otp' }
+  /** NTAG203: the CC is not the factory one; it is never written here (one-time programmable). */
+  | { code: 'cc-kept' }
+  /** NTAG203: the one-way counter (page 41) is not 0; it can only go up, never back. */
+  | { code: 'counter-oneway' }
   /** NTAG NFC counter was enabled: it is switched off, but its value cannot be reset. */
   | { code: 'counter' }
   /** Units not read (key / password needed): left as they are. */
@@ -94,6 +105,7 @@ function isOk(img: TagImage, unit: number): boolean {
 export function planFactoryReset(target: TagImage): FactoryPlan {
   if (target.unitStatus.some((s) => s === 'error')) return { ...EMPTY, block: 'interrupted' };
   if (isNtag(target.kind)) return planNtag(target);
+  if (isNtag203(target.kind)) return planNtag203(target);
   if (isMifare(target.kind)) return planMifare(target);
   if (isFelica(target.kind)) return planFelica(target);
   return EMPTY;
@@ -193,6 +205,43 @@ function planNtag(target: TagImage): FactoryPlan {
   };
   const areaOf = (u: number): FactoryArea => (u === 3 ? 'cc' : u === p.cfg0 || u === p.cfg1 ? 'config' : u === p.pwd || u === p.pack ? 'password' : 'data');
   return finish(target, desired, ordered, areaOf, [p.pwd, p.pack], issues, [p.cfg0, p.cfg1], true);
+}
+
+// --- NTAG203 ------------------------------------------------------------------------
+
+/**
+ * NTAG203 (no CFG / PWD / PACK): only the user memory goes back. The CC, the lock
+ * bits and the counter are one-way, so they are reported instead of written - even
+ * a CC change that would only set bits is left alone (a "factory" CC that differs
+ * from what this tag shipped with is a guess; NTAG203 2026-11-22 design).
+ */
+function planNtag203(target: TagImage): FactoryPlan {
+  const kind = target.kind;
+  const spec = specFor(kind);
+  const l = type2Layout(kind);
+  const size = spec.unitSize;
+  const fac = factoryImage(kind, hexToBytes(target.uid));
+  const issues: FactoryIssue[] = [];
+  const desired = new Uint8Array(target.data);
+  const unread: number[] = [];
+  for (let u = l.userFirst; u <= l.userLast; u++) {
+    if (!isOk(target, u)) {
+      unread.push(u);
+      continue;
+    }
+    desired.set(unitOf(fac, u, size), u * size);
+  }
+  if (isOk(target, l.ccPage) && !same(unitOf(target.data, l.ccPage, size), unitOf(fac, l.ccPage, size))) issues.push({ code: 'cc-kept' });
+  const staticLock = target.data[l.staticLockPage * size + 2] | target.data[l.staticLockPage * size + 3];
+  const dyn = unitOf(target.data, l.dynLockPage, size);
+  if ((isOk(target, l.staticLockPage) && staticLock !== 0) || (isOk(target, l.dynLockPage) && (dyn[0] !== 0 || dyn[1] !== 0))) {
+    issues.push({ code: 'lock-bits' });
+  }
+  const counter = unitOf(target.data, l.counterPage!, size);
+  if (isOk(target, l.counterPage!) && (counter[0] !== 0 || counter[1] !== 0)) issues.push({ code: 'counter-oneway' });
+  // Only user pages differ in `desired`: pages 0-3, 40 and 41 are never written.
+  if (unread.length) issues.push({ code: 'unread', units: unread });
+  return finish(target, desired, (w) => w, () => 'data', [], issues, [], true);
 }
 
 // --- MIFARE Classic ----------------------------------------------------------------

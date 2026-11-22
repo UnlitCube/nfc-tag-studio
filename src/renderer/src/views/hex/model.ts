@@ -12,7 +12,9 @@ import {
   isForbiddenUnit,
   isMifare,
   isNtag,
+  isNtag203,
   isProtectedUnit,
+  isType2,
   mifareDataBlocks,
   mifareIsTrailer,
   mifareSectorCount,
@@ -21,13 +23,14 @@ import {
   ntagPages,
   regionOf,
   specFor,
+  type2Layout,
 } from '@shared/tags';
 import type { PlanWarningCode, WritePlan } from '@shared/tag';
 import { lockedUnitsOf, planWrites } from '@shared/tag';
 import { felicaBlockName } from '@shared/felica';
 import type { ReaderStatus, TagImage } from '@shared/types';
 import { hexToBytes, utf8ToBytes } from '@shared/hex';
-import { tagOpBlock } from '../../lib/readerState';
+import { cardPasswordAuth, tagOpBlock } from '../../lib/readerState';
 import type { TagOpBlock } from '../../lib/readerState';
 
 export type Endian = 'BE' | 'LE';
@@ -61,10 +64,11 @@ export function selectionBounds(anchor: number, cursor: number): { lo: number; h
 /**
  * NTAG page 2 bytes 0-1 (BCC1 = the UID check byte, and an internal byte) are
  * fixed at manufacture like the UID itself: read-only per BYTE (the lock bytes 2-3
- * of the same page stay editable as a protected area). R-UX-8.
+ * of the same page stay editable as a protected area). R-UX-8. The same on every
+ * Type 2 tag here (NTAG21x and NTAG203: page 2 = BCC1, internal, static lock 0-1).
  */
 export function isUidCheckByte(kind: TagKind, byteIndex: number): boolean {
-  return isNtag(kind) && (byteIndex === 8 || byteIndex === 9);
+  return isType2(kind) && (byteIndex === 8 || byteIndex === 9);
 }
 
 /** True when any byte of [lo, hi] (inclusive) lies in a forbidden unit (or is a UID check byte). */
@@ -73,7 +77,7 @@ export function rangeTouchesForbidden(kind: TagKind, lo: number, hi: number): bo
   for (let u = Math.floor(lo / size); u <= Math.floor(hi / size); u++) {
     if (isForbiddenUnit(kind, u)) return true;
   }
-  return isNtag(kind) && lo <= 9 && hi >= 8;
+  return isType2(kind) && lo <= 9 && hi >= 8;
 }
 
 /** Read bytes [start, start+length) as an unsigned integer with the given endianness. */
@@ -189,8 +193,8 @@ export function restoreLockedBytes(kind: TagKind, edited: Uint8Array, original: 
     const off = unit * spec.unitSize;
     for (let i = 0; i < spec.unitSize; i++) out[off + i] = original[off + i];
   }
-  // NTAG page 2 bytes 0-1: the UID check byte + internal byte (R-UX-8).
-  if (isNtag(kind)) {
+  // Type 2 (NTAG21x / NTAG203) page 2 bytes 0-1: the UID check byte + internal byte (R-UX-8).
+  if (isType2(kind)) {
     out[8] = original[8];
     out[9] = original[9];
   }
@@ -263,6 +267,8 @@ const IRREVERSIBLE_WARNING_CODES: ReadonlySet<PlanWarningCode> = new Set([
   'CONFIG',
   'PASSWORD',
   'FELICA_MC',
+  // NTAG203 page 41: the start value of the one-way counter can never go back to 0.
+  'COUNTER',
 ]);
 
 /**
@@ -370,7 +376,7 @@ export function writeReadiness(i: {
       const ex = p ? p.excluded : null;
       const protectedN = ex ? ex.protected.length : 0;
       const lockedN = ex ? ex.locked.length : 0;
-      const otherN = ex ? ex.keyA.length + ex.invalid.length + ex.otp.length : 0;
+      const otherN = ex ? ex.keyA.length + ex.invalid.length + ex.otp.length + ex.counter.length : 0;
       if (protectedN + lockedN + otherN > 0) return { relation, card, block: { type: 'excluded', protectedN, lockedN, otherN } };
       return { relation, card, block: { type: 'nothing' } };
     }
@@ -397,6 +403,11 @@ export interface HexWritePlan {
     invalid: number[];
     /** NTAG static lock page whose only change clears a lock bit (one-time bits cannot go back to 0). */
     otp: number[];
+    /**
+     * NTAG203 counter page (41) that is not written: the counter already started (not
+     * 00 00) or was not read - a write would be ADDED to it, not set (shared planWrites).
+     */
+    counter: number[];
   };
   /** Copy only: units that differ from the target but are deliberately not copied. */
   notCopied: {
@@ -416,24 +427,30 @@ function unitDiffers(a: Uint8Array, b: Uint8Array, unit: number, size: number, f
 }
 
 /**
- * Bytes of a protected unit that a copy compares. NTAG page 2 bytes 0-1 are the
+ * Bytes of a protected unit that a copy compares. Type 2 page 2 bytes 0-1 are the
  * UID check byte + an internal byte (read-only, differ on every tag): only the
- * lock bytes 2-3 count. The NTAG213 dynamic-lock byte 3 is a fixed read value.
+ * lock bytes 2-3 count. The NTAG213 dynamic-lock byte 3 is a fixed read value;
+ * the NTAG203 dynamic lock is bytes 0-1 only (bytes 2-3 are not used).
  */
-function copyCompareRange(kind: TagKind, unit: number, size: number): [number, number] {
-  if (isNtag(kind)) {
+export function copyCompareRange(kind: TagKind, unit: number, size: number): [number, number] {
+  if (isType2(kind)) {
     if (unit === 2) return [2, 4];
-    if (unit === ntagPages(kind).dynLock) return [0, 3];
+    if (unit === type2Layout(kind).dynLockPage) return isNtag203(kind) ? [0, 2] : [0, 3];
   }
   return [0, size];
 }
 
-/** Units whose writes change protection (take effect after re-placing the tag). */
+/**
+ * Units whose writes change protection (take effect after re-placing the tag).
+ * NTAG203: the static and dynamic lock pages only (no CFG / password; its counter
+ * page 41 is not a protection setting).
+ */
 export function protectionUnits(kind: TagKind): number[] {
   if (isNtag(kind)) {
     const p = ntagPages(kind);
     return [2, p.dynLock, p.cfg0, p.cfg1, p.pwd, p.pack];
   }
+  if (isNtag203(kind)) return [type2Layout(kind).staticLockPage, type2Layout(kind).dynLockPage];
   if (isFelica(kind)) return [specFor(kind).unitCount - 1];
   return [];
 }
@@ -449,6 +466,8 @@ function summarizeExcluded(plan: WritePlan): HexWritePlan['excluded'] {
     invalid: byCode('ACCESS_BITS_INVALID'),
     // planWrites marks an NTAG page 2 edit that only clears lock bits as forbidden + LOCK_IRREVERSIBLE.
     otp: byCode('LOCK_IRREVERSIBLE').filter((u) => forbidden.has(u)),
+    // planWrites marks a started / unread NTAG203 counter as forbidden + COUNTER.
+    counter: byCode('COUNTER').filter((u) => forbidden.has(u)),
   };
 }
 
@@ -489,8 +508,8 @@ export function planHexWrite(i: {
       if (!unitDiffers(i.data, target.data, u, size, from, to)) continue;
       if (i.includeProtected && dirty) {
         effective.set(i.data.subarray(u * size, (u + 1) * size), u * size);
-        // NTAG page 2: the UID check bytes are the TARGET's own (I1, R-UX-8).
-        if (isNtag(i.kind) && u === 2) effective.set(target.data.subarray(8, 10), 8);
+        // Type 2 page 2: the UID check bytes are the TARGET's own (I1, R-UX-8).
+        if (isType2(i.kind) && u === 2) effective.set(target.data.subarray(8, 10), 8);
       } else notCopied.protected.push(u);
       continue;
     }
@@ -621,8 +640,8 @@ export function keepReadOnlyUnits(
       }
     }
   }
-  // NTAG page 2 bytes 0-1 stay read-only even when protected areas are editable (R-UX-8).
-  if (isNtag(kind)) {
+  // Type 2 page 2 bytes 0-1 stay read-only even when protected areas are editable (R-UX-8).
+  if (isType2(kind)) {
     for (const i of [8, 9]) {
       if (out[i] !== current[i]) {
         out[i] = current[i];
@@ -665,8 +684,10 @@ export type InitMode = 'ndef' | 'zero';
 
 /**
  * The data area cleared to a blank state, per kind:
- *  - NTAG: user pages zeroed + an empty NDEF TLV (03 00 FE) on page 4. UID, CC,
- *    lock, config and password pages are kept.
+ *  - NTAG21x / NTAG203 (Type 2): user pages zeroed + an empty NDEF TLV (03 00 FE)
+ *    on page 4, after any Lock / Memory Control TLVs. UID, CC, lock, config and
+ *    password pages (NTAG203: the dynamic lock page 40 and the counter page 41)
+ *    are kept - only the user memory (NTAG203: pages 4-39) changes.
  *  - FeliCa Lite-S: S_PAD0..13 zeroed. REG and MC are kept.
  *  - MIFARE 'ndef': the data blocks of the NDEF sectors zeroed + 03 00 FE in the
  *    first one; MAD, trailers and non-NDEF sectors are kept (stays NDEF-formatted).
@@ -677,7 +698,7 @@ export function initializeImage(kind: TagKind, data: Uint8Array, mode: InitMode 
   const spec = specFor(kind);
   const next = new Uint8Array(data);
   const size = spec.unitSize;
-  if (isNtag(kind)) {
+  if (isType2(kind)) {
     const us = spec.userStartUnit * size;
     // Keep the Lock / Memory Control TLVs at the start of the user memory: they describe the
     // tag's lock bytes, not data, and are part of the factory content (a real NTAG213 ships
@@ -717,21 +738,52 @@ export function isValidNtagPassword(s: string): boolean {
 
 /**
  * True when the active reader cannot send PWD_AUTH: a storage-only reader (Sony
- * PaSoRi and the like: FF B0 / FF D6 only, no raw NFC-A commands). Known from the
- * tag on it (`card.rawCommands`), or - with no tag - from an explicit "storage"
- * driver setting. With no tag and the automatic driver it is not known yet: false.
+ * PaSoRi 3.0 and the like: FF B0 / FF D6 only, no raw NFC-A commands) that cannot
+ * open a raw session either (D16, 2026-11-22: a PaSoRi 4.0 can - card.rawSession /
+ * activeRawSession). Known from the tag on it (`card.rawCommands` /
+ * `card.rawSession`), or - with no tag - from the transport main resolved for the
+ * active reader. With neither known it is not known yet: false.
  */
 export function passwordAuthUnavailable(reader: ReaderStatus | null): boolean {
   if (!reader) return false;
-  if (reader.card) return !reader.card.rawCommands;
-  // No tag: the transport main resolved for the active reader (D11).
-  if (reader.activeDriver) return reader.activeDriver === 'storage';
+  // A tag on the reader: what works with it (F2: a MIFARE / FeliCa on a PaSoRi 4.0 is the reader's say).
+  const withCard = cardPasswordAuth(reader);
+  if (withCard !== null) return !withCard;
+  // No tag: the transport main resolved for the active reader (D11), or its raw session (D16).
+  if (reader.activeDriver) return reader.activeDriver === 'storage' && !reader.activeRawSession;
   return reader.driverMode === 'storage';
 }
 
 // ---------------------------------------------------------------------------
 // NTAG password protection from the parameter editor (review R-UX-5)
 // ---------------------------------------------------------------------------
+
+/**
+ * The binary editor's password after one of its writes (D16-RAW-1; 2026-11-22
+ * review N1). `pw`: the password the write sent; `wrote`: the write returned a
+ * result; `pwAfter`: ops.ntagPasswordAfterWrite (undefined = the PWD page was not in
+ * the write, a string = the new PWD written, null = not known whether it was);
+ * `rereadAt`: readAt of the document after the write when the write re-read it as
+ * this tag (null = it did not).
+ *  - password: the new value of the field (the PWD this write set, when it is not
+ *    the one typed), null = leave it;
+ *  - pwReadAt: the document was read WITH a password (deniedHint: "the password did
+ *    not open these pages") - only when the re-read really sent one: the typed one
+ *    (PWD page untouched) or the new PWD. With pwAfter null the re-read sent none
+ *    (ops.readbackOptions), so its 'denied' pages say nothing about the password.
+ *    null = leave it. Pure.
+ */
+export function hexPasswordAfterWrite(i: {
+  pw: string | undefined;
+  wrote: boolean;
+  pwAfter: string | null | undefined;
+  rereadAt: number | null;
+}): { password: string | null; pwReadAt: number | null } {
+  if (!i.pw || !i.wrote) return { password: null, pwReadAt: null };
+  const password = typeof i.pwAfter === 'string' && i.pwAfter !== i.pw.toUpperCase() ? i.pwAfter : null;
+  const pwReadAt = i.pwAfter !== null && i.rereadAt !== null ? i.rereadAt : null;
+  return { password, pwReadAt };
+}
 
 export type DeniedHint = 'ntagStorage' | 'ntagWrongPw' | 'ntagNoPw' | 'ntag' | 'mifare' | 'other';
 
@@ -774,6 +826,21 @@ export function ntagCfgLockConflict(kind: TagKind, cfg: { auth0: number; cfgLock
 /** AUTH0 within the memory = password protection is on (AUTH0 past the last page = off). */
 export function ntagProtectionOn(kind: TagKind, auth0: number): boolean {
   return isNtag(kind) && auth0 < specFor(kind).unitCount;
+}
+
+/** The NTAG capability container (CC) page: what a storage reader identifies the tag from. */
+export const NTAG_CC_PAGE = 3;
+
+/**
+ * Read protection (PROT = 1) that starts at or before the CC page (2026-11-22 review
+ * F1). The identification on a storage reader reads the CC (FF B0 of page 3): such a
+ * tag can no longer be identified there, and a tag that is not identified is not
+ * read - on a Sony PaSoRi 3.0 nor on a 4.0 (it identifies over storage too; a raw
+ * session is opened only for a read of a known NTAG), whatever the password. Raw
+ * readers (ACR122U) still identify it from GET_VERSION. Pure.
+ */
+export function ntagCcReadProtected(kind: TagKind, prot: boolean, auth0: number): boolean {
+  return isNtag(kind) && prot && auth0 <= NTAG_CC_PAGE;
 }
 
 /** The PWD or PACK page differs from what was read / opened (a password is being set in this document). */

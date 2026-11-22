@@ -1,7 +1,7 @@
 // Pure helpers for the batch-issue (量産) view. No React / DOM imports, so the
 // logic is unit-testable in a Node environment (tests/issue-*.test.ts).
 // Owner: renderer-issue.
-import type { DataSchema, IssueContext, SchemaField } from '@shared/schema/types';
+import type { DataSchema, SchemaField } from '@shared/schema/types';
 import type {
   ErrorCode,
   IssueEvent,
@@ -9,15 +9,15 @@ import type {
   IssueLogEntry,
   IssueTemplate,
   LanguageSetting,
+  MifareKeyEntry,
   ReaderStatus,
   UnitStatus,
 } from '@shared/types';
 import type { NdefRecordDraft } from '@shared/ndef/types';
 import type { TagKind } from '@shared/tags';
-import { factoryImage, isMifare, isNtag, isProtectedUnit, specFor } from '@shared/tags';
+import { isMifare, isProtectedUnit, isType2, specFor } from '@shared/tags';
 import { ERROR_MESSAGES } from '@shared/errorMessages';
-import { SchemaValueError, buildSchemaWrites, encodeSchema, expandDraft } from '@shared/schema';
-import { encodeDrafts, type2Capacity } from '@shared/ndef';
+import { cardPasswordAuth } from '../../lib/readerState';
 
 export interface Sequence {
   start: number;
@@ -67,13 +67,7 @@ export function schemaInputFields(schema: DataSchema): SchemaField[] {
 }
 
 /** CSV column names a schema references (source "csv"), first-seen order, deduped. */
-export function schemaCsvColumns(schema: DataSchema): string[] {
-  const cols: string[] = [];
-  for (const f of schema.fields) {
-    if (f.source.kind === 'csv' && !cols.includes(f.source.column)) cols.push(f.source.column);
-  }
-  return cols;
-}
+export { schemaCsvColumns } from '@shared/issue';
 
 /** True when any field draws from the job's incrementing sequence counter. */
 export function schemaUsesSequence(schema: DataSchema): boolean {
@@ -428,20 +422,25 @@ export function issueSoundOn(jobSound: boolean | null | undefined, globalSound: 
 
 /**
  * Can the active reader send NTAG password authentication (PWD_AUTH)?
- *  - raw:     yes (ACR122U / transparent readers, the virtual reader)
- *  - storage: no (storage-only readers such as Sony PaSoRi): a password-protected
- *             tag can never be rewritten (or read, with read protection) on it
+ *  - raw:     yes (ACR122U / transparent readers, the virtual reader, and a
+ *             storage reader that opens a raw session for it - D16, 2026-11-22:
+ *             Sony PaSoRi 4.0)
+ *  - storage: no (storage-only readers such as Sony PaSoRi 3.0): a password-
+ *             protected tag can never be rewritten (or read, with read
+ *             protection) on it
  *  - unknown: no tag on a real reader in automatic mode - main resolves the
  *             transport from the reader name, which the renderer does not see
- * The tag on the active reader tells it for sure (CardInfo.rawCommands). Pure.
+ * The tag on the active reader tells it for sure (CardInfo.rawCommands /
+ * rawSession). Pure.
  */
 export type ReaderAuth = 'raw' | 'storage' | 'unknown';
 
 export function readerAuth(r: ReaderStatus | null): ReaderAuth {
   if (!r || !r.activeReader) return 'unknown';
-  if (r.card && r.card.readerName === r.activeReader) return r.card.rawCommands ? 'raw' : 'storage';
-  // No tag: the transport main resolved for the active reader (D11).
-  if (r.activeDriver) return r.activeDriver === 'storage' ? 'storage' : 'raw';
+  // A tag on the reader: what works with it (F2: a MIFARE / FeliCa on a PaSoRi 4.0 is the reader's say).
+  if (r.card && r.card.readerName === r.activeReader) return cardPasswordAuth(r) ? 'raw' : 'storage';
+  // No tag: the transport main resolved for the active reader (D11), or its raw session (D16).
+  if (r.activeDriver) return r.activeDriver !== 'storage' || r.activeRawSession ? 'raw' : 'storage';
   if (r.driverMode === 'storage') return 'storage';
   if (r.driverMode === 'acr122' || r.driverMode === 'transparent') return 'raw';
   const active = r.readers.find((x) => x.name === r.activeReader);
@@ -528,84 +527,9 @@ export function duplicatePlan(kind: TagKind, unitStatus: readonly UnitStatus[]):
 // CSV / template check before starting (ISSUE-4)
 // ---------------------------------------------------------------------------
 
-export type RowProblem =
-  /** `row`: 1-based CSV data row (header not counted); null = the template itself (no CSV). */
-  | { row: number | null; type: 'too-big'; bytes: number; cap: number }
-  | { row: number | null; type: 'value'; fieldId: string | null; message: string };
-
-/** A placeholder UID of the kind's length, so {{uid}} / uid fields encode at their real size. */
-export function dummyUid(kind: TagKind): string {
-  return '0'.repeat(specFor(kind).uidBytes * 2);
-}
-
-/**
- * Try to build the data for every tag the job would issue (each CSV row from
- * `rowStart`, or one tag when there is no CSV) and report the rows that cannot
- * be written: values that do not fit the schema, NDEF messages larger than the
- * NTAG's capacity. A bad row would otherwise fail on every tag placed (the
- * engine does not skip it). Duplicate mode has nothing to check. Pure.
- */
-export function findBadRows(a: {
-  template: IssueTemplate;
-  kind: TagKind;
-  rows: Record<string, string>[] | null;
-  rowStart: number;
-  next: number;
-  step: number;
-  now: Date;
-  /** How many problems to return in `first` (the count covers every row). */
-  max?: number;
-}): { count: number; first: RowProblem[] } {
-  const max = a.max ?? 5;
-  const first: RowProblem[] = [];
-  let count = 0;
-  if (a.template.type === 'image') return { count, first };
-  const uid = dummyUid(a.kind);
-  const indices: (number | null)[] = [];
-  if (a.rows) for (let i = Math.max(0, a.rowStart); i < a.rows.length; i++) indices.push(i);
-  else indices.push(null);
-  let n = 0;
-  for (const i of indices) {
-    const ctx: IssueContext = {
-      seq: a.next + n * a.step,
-      row: i != null && a.rows ? (a.rows[i] ?? null) : null,
-      inputs: a.template.type === 'schema' ? a.template.inputs : {},
-      uid,
-      now: a.now,
-    };
-    n += 1;
-    const p = checkOne(a.template, a.kind, ctx, i == null ? null : i + 1);
-    if (p) {
-      count += 1;
-      if (first.length < max) first.push(p);
-    }
-  }
-  return { count, first };
-}
-
-function checkOne(tpl: IssueTemplate, kind: TagKind, ctx: IssueContext, row: number | null): RowProblem | null {
-  try {
-    if (tpl.type === 'schema') {
-      const { bytes } = encodeSchema(tpl.schema, ctx);
-      if (tpl.schema.area.mode === 'ndef' && isNtag(kind)) {
-        buildSchemaWrites(tpl.schema, kind, factoryImage(kind, new Uint8Array(specFor(kind).uidBytes)), bytes);
-      }
-      return null;
-    }
-    if (tpl.type === 'ndef') {
-      const message = encodeDrafts(tpl.records.map((r) => expandDraft(r, ctx)));
-      if (isNtag(kind)) {
-        const cap = type2Capacity(kind);
-        if (message.length > cap) return { row, type: 'too-big', bytes: message.length, cap };
-      }
-      return null;
-    }
-    return null;
-  } catch (err) {
-    const fieldId = err instanceof SchemaValueError && !err.fieldId.startsWith('_') ? err.fieldId : null;
-    return { row, type: 'value', fieldId, message: err instanceof Error ? err.message : String(err) };
-  }
-}
+// The row / template checks moved to src/shared/issue/check.ts (design-cli §5: the
+// `nfcts` command runs the same check). Re-exported for the screen and its tests.
+export { dummyUid, findBadRows, type RowProblem } from '@shared/issue';
 
 // ---------------------------------------------------------------------------
 // Checks before starting (ISSUE-5/10): what stops the start button (block),
@@ -707,7 +631,7 @@ export function startChecks(i: StartCheckInput): StartCheck[] {
   } else if (i.template === 'image' && i.imageUnits === 0) {
     out.push({ level: 'block', code: 'image-empty' });
   }
-  if (i.template === 'ndef' && !isNtag(i.kind) && !isMifare(i.kind)) {
+  if (i.template === 'ndef' && !isType2(i.kind) && !isMifare(i.kind)) {
     out.push({ level: 'block', code: 'ndef-kind' });
   }
   if (!i.seqOk) out.push({ level: 'block', code: 'bad-seq' });
@@ -762,4 +686,89 @@ export function validNtagSecret(password: string, pack: string): boolean {
 export function jobStamp(d: Date): string {
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// ---------------------------------------------------------------------------
+// Templates (design-cli §5.2): "Save as template…" / "Open template…" on this
+// screen. The file format is src/shared/issue (also read by `nfcts issue`).
+// ---------------------------------------------------------------------------
+
+export type TemplateSaveBlock = 'image' | 'protect' | 'not-ready' | 'bad-seq' | 'bad-placeholder' | 'ambiguous-key';
+
+/**
+ * Why the form cannot be saved as a template, or null. A duplicate (image) is not
+ * a template; a password is never written to a file (I4: refuse, do not drop it
+ * silently). A file that could not be opened again is not written either
+ * (2026-11-22 review): NDEF records with a placeholder the template file refuses
+ * (`badPlaceholders`, e.g. '{{seq :6}}'), or a selected MIFARE key whose label
+ * names more than one key (`ambiguousKeyLabels`: the file keeps labels only). Pure.
+ */
+export function templateSaveBlock(a: {
+  template: 'schema' | 'ndef' | 'image';
+  templateReady: boolean;
+  protect: boolean;
+  seqOk: boolean;
+  badPlaceholders?: readonly string[];
+  ambiguousKeyLabels?: readonly string[];
+}): TemplateSaveBlock | null {
+  if (a.template === 'image') return 'image';
+  if (a.protect) return 'protect';
+  if (!a.templateReady) return 'not-ready';
+  if (!a.seqOk) return 'bad-seq';
+  if (a.template === 'ndef' && (a.badPlaceholders?.length ?? 0) > 0) return 'bad-placeholder';
+  if ((a.ambiguousKeyLabels?.length ?? 0) > 0) return 'ambiguous-key';
+  return null;
+}
+
+/**
+ * Labels of the selected operator keys that name more than one key in the store
+ * (built-ins included): saved by label, such a template opens with the key missing
+ * on the screen and fails with TEMPLATE_INVALID (key-label-ambiguous) in the
+ * command. The key store does not refuse duplicate labels. Pure.
+ */
+export function ambiguousKeyLabels(keys: readonly MifareKeyEntry[], selectedIds: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const label of templateKeyLabels(keys, selectedIds)) {
+    if (keys.filter((k) => k.label === label).length > 1) out.push(label);
+  }
+  return out;
+}
+
+/**
+ * Labels of the selected operator keys, for the file (ids differ per PC). The
+ * built-in public keys are left out: they are always used (I3). Pure.
+ */
+export function templateKeyLabels(keys: readonly MifareKeyEntry[], selectedIds: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const k of keys) {
+    if (!k.builtin && selectedIds.includes(k.id) && !out.includes(k.label)) out.push(k.label);
+  }
+  return out;
+}
+
+/**
+ * The keys to select for an opened template: the built-in public keys, plus each
+ * label that names exactly one key. Labels with no key / more than one key come
+ * back in `missing` (the screen says so; nothing is guessed). Pure.
+ */
+export function keysForTemplate(keys: readonly MifareKeyEntry[], labels: readonly string[]): { ids: string[]; missing: string[] } {
+  const ids = keys.filter((k) => k.builtin).map((k) => k.id);
+  const missing: string[] = [];
+  for (const label of labels) {
+    const hits = keys.filter((k) => k.label === label);
+    if (hits.length !== 1) missing.push(label);
+    else if (!ids.includes(hits[0].id)) ids.push(hits[0].id);
+  }
+  return { ids, missing };
+}
+
+/** The NDEF records would put a Wi-Fi password into the file (it is not encrypted). Pure. */
+export function templateHasSecret(t: IssueTemplate | null): boolean {
+  return !!t && t.type === 'ndef' && t.records.some((r) => r.kind === 'wifi' && r.password.trim() !== '');
+}
+
+/** "会員証 2026.nfcissue": the characters Windows refuses in a file name become "_". Pure. */
+export function templateFileName(name: string): string {
+  const base = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/[. ]+$/, '').trim();
+  return `${base || 'template'}.nfcissue`;
 }

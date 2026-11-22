@@ -57,8 +57,20 @@ export function SettingsView() {
   const activeText = active ? (active.virtual ? t('settings.reader.virtual') : active.name) : t('settings.reader.activeNone');
   // The tag's transport when a tag is on the reader, else what main resolved for the active reader (D11).
   const drv = card?.driver ?? reader?.activeDriver ?? null;
+  // D16: a storage reader that opens a raw session for a password / "Look closer" (Sony PaSoRi 4.0).
+  // The reader's own ability - not the tag's: a MIFARE / FeliCa on it must not flip the
+  // description to "storage only" (2026-11-22 review F2).
+  const rawSession = reader?.activeRawSession === true || card?.rawSession === true;
   const driverText = drv
-    ? t(drv === 'acr122' ? 'settings.resolved.acr122' : drv === 'transparent' ? 'settings.resolved.transparent' : 'settings.resolved.storage')
+    ? t(
+        drv === 'acr122'
+          ? 'settings.resolved.acr122'
+          : drv === 'transparent'
+            ? 'settings.resolved.transparent'
+            : rawSession
+              ? 'settings.resolved.storageRawSession'
+              : 'settings.resolved.storage',
+      )
     : t('settings.reader.driverNoTag');
 
   async function chooseReader(name: string) {

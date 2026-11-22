@@ -15,7 +15,7 @@ export function schemaPresets(nowIso: string): DataSchema[] {
     id: 'preset-employee-id',
     name: '社員証 ID',
     description: '連番の社員 ID（8 桁）に Luhn チェックディジットを付けて、NTAG のユーザー領域に書き込みます。UID は複製しません。',
-    tagKinds: ['NTAG213', 'NTAG215', 'NTAG216'],
+    tagKinds: ['NTAG213', 'NTAG215', 'NTAG216', 'NTAG203'],
     area: { mode: 'raw', startUnit: 4 },
     size: 9,
     fields: [
@@ -31,7 +31,7 @@ export function schemaPresets(nowIso: string): DataSchema[] {
     id: 'preset-attendance',
     name: '勤怠タグ',
     description: '社員番号（BCD 8 桁）と発行日（YYYYMMDD）を記録し、CRC-16 で保護します。',
-    tagKinds: ['NTAG213', 'NTAG215', 'NTAG216'],
+    tagKinds: ['NTAG213', 'NTAG215', 'NTAG216', 'NTAG203'],
     area: { mode: 'raw', startUnit: 4 },
     size: 10,
     fields: [
@@ -48,7 +48,7 @@ export function schemaPresets(nowIso: string): DataSchema[] {
     id: 'preset-membership',
     name: '会員番号',
     description: '組織コード（2 バイト）と連番の会員番号（4 バイト整数）に XOR チェックサムを付けます。',
-    tagKinds: ['NTAG213', 'NTAG215', 'NTAG216'],
+    tagKinds: ['NTAG213', 'NTAG215', 'NTAG216', 'NTAG203'],
     area: { mode: 'raw', startUnit: 4 },
     size: 7,
     fields: [

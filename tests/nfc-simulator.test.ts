@@ -9,8 +9,9 @@ import {
   apduUpdateBinary,
   isSuccessSw,
   splitResponse,
+  swHex,
 } from '../src/main/nfc/apdu';
-import { wrapRawCommand, unwrapRawResponse } from '../src/main/nfc/driver';
+import { ReaderIo, wrapRawCommand, unwrapRawResponse } from '../src/main/nfc/driver';
 import { ntagFastRead, ntagGetVersion, ntagPwdAuth, ntagRead, ntagWrite } from '../src/main/nfc/apdu';
 import { encodeAccessBits, kindFromVersion, kindHintFromAtr, mifareTrailerBlock, ntagPages } from '../src/shared/tags';
 import { VIRTUAL_READER_NAME } from '../src/shared/reader';
@@ -150,6 +151,36 @@ describe('simulator raw NFC-A (acr122 framing)', () => {
   });
 });
 
+describe('simulator raw NFC-A (transparent framing in the PC/SC Part 3 form, D16)', () => {
+  // 2026-11-22: the simulator used to answer C0 03 00 <status> 00 - a form no
+  // reader sends - and driver.ts read it the same wrong way, so both stayed green
+  // while a real success (C0 03 00 90 00) was a READ_FAILED.
+  it('answers GET_VERSION as C0 03 00 90 00 92 01 00 96 02 00 00 97 08 <version> 90 00', async () => {
+    const { conn } = await connectTo('NTAG213');
+    const resp = await conn.transmit(wrapRawCommand('transparent', ntagGetVersion()));
+    expect(Array.from(resp.subarray(0, 14))).toEqual([0xc0, 0x03, 0x00, 0x90, 0x00, 0x92, 0x01, 0x00, 0x96, 0x02, 0x00, 0x00, 0x97, 0x08]);
+    expect(kindFromVersion(unwrapRawResponse('transparent', resp))).toBe('NTAG213');
+  });
+
+  it('a WRITE ACK is a 4-bit answer (92 01 04, 97 01 0A); a NAK is ACCESS_DENIED', async () => {
+    const { conn } = await connectTo('NTAG213');
+    const ack = await conn.transmit(wrapRawCommand('transparent', ntagWrite(4, hexToBytes('DEADBEEF'))));
+    expect(Array.from(ack.subarray(5, 8))).toEqual([0x92, 0x01, 0x04]);
+    expect(Array.from(unwrapRawResponse('transparent', ack))).toEqual([0x0a]);
+    const read = unwrapRawResponse('transparent', await conn.transmit(wrapRawCommand('transparent', ntagRead(4))));
+    expect(Array.from(read.subarray(0, 4))).toEqual([0xde, 0xad, 0xbe, 0xef]);
+    const nak = await conn.transmit(wrapRawCommand('transparent', ntagWrite(0, hexToBytes('00000000'))));
+    expect(() => unwrapRawResponse('transparent', nak)).toThrow(expect.objectContaining({ code: 'ACCESS_DENIED' }));
+  });
+
+  it('no answer (a MIFARE tag and an NTAG command) is a C0 failure, not a short answer', async () => {
+    const { conn } = await connectTo('MIFARE_CLASSIC_1K');
+    const resp = await conn.transmit(wrapRawCommand('transparent', ntagGetVersion()));
+    expect(Array.from(resp)).toEqual([0xc0, 0x03, 0x01, 0x64, 0x01, 0x90, 0x00]);
+    expect(() => unwrapRawResponse('transparent', resp)).toThrow(expect.objectContaining({ code: 'READ_FAILED' }));
+  });
+});
+
 describe('simulator NTAG password behaviour matches hardware (2026-11-12 review R-WRITE-2)', () => {
   it('PWD and PACK always read back as 00 (READ, FAST_READ and FF B0), PWD_AUTH still uses them', async () => {
     const backend = createSimulatorBackend();
@@ -192,5 +223,161 @@ describe('simulator NTAG password behaviour matches hardware (2026-11-12 review 
     expect(isSuccessSw(splitResponse(await next.transmit(apduReadBinary(4, 16))).sw)).toBe(false);
     expect(isSuccessSw(splitResponse(await next.transmit(apduUpdateBinary(5, hexToBytes('01020304')))).sw)).toBe(false);
     expect(isSuccessSw(splitResponse(await next.transmit(apduReadBinary(3, 16))).sw)).toBe(true);
+  });
+});
+
+describe('simulator: the PaSoRi 4.0 look-alike storage one-off miss (loseStorageFrames, tests only - second review D16 B-4 / B-5)', () => {
+  const swOf = async (conn: CardConnection, apdu: Uint8Array): Promise<string> => swHex(splitResponse(await conn.transmit(apdu)).sw);
+
+  it('the next FF B0 / FF D6 of that page answers 6A 82 and the tag stays IDLE for the connection; a new connection wakes it', async () => {
+    const backend = createSimulatorBackend();
+    await backend.start(() => {});
+    backend.newTag('NTAG213');
+    backend.setRawSession(true);
+    backend.loseStorageFrames(1, 4);
+    const conn = await backend.connect(VIRTUAL_READER_NAME);
+    expect(await swOf(conn, apduReadBinary(3, 16))).toBe('9000'); // another page: answered
+    expect(await swOf(conn, apduReadBinary(4, 16))).toBe('6A82'); // the planned miss
+    expect(await swOf(conn, apduReadBinary(3, 16))).toBe('6A82'); // IDLE now, like after a refusal
+    await conn.disconnect();
+    const again = await backend.connect(VIRTUAL_READER_NAME);
+    expect(await swOf(again, apduReadBinary(4, 16))).toBe('9000'); // used up, and the tag is awake
+    const io = new ReaderIo(again, 'storage', { refusalIdlesTag: true });
+    backend.loseStorageFrames(1); // any page; FF D6 writes nothing
+    const page5 = Array.from(backend.tag!.image.subarray(20, 24));
+    await expect(io.updateBinary(5, hexToBytes('01020304'))).rejects.toMatchObject({ code: 'ACCESS_DENIED' });
+    expect(io.refusalIdled).toBe(true);
+    expect(Array.from(backend.tag!.image.subarray(20, 24))).toEqual(page5);
+    await again.disconnect();
+  });
+
+  it('only the PaSoRi 4.0 look-alike uses it (the default virtual reader answers as before)', async () => {
+    const backend = createSimulatorBackend();
+    await backend.start(() => {});
+    backend.newTag('NTAG213');
+    backend.loseStorageFrames(1);
+    const conn = await backend.connect(VIRTUAL_READER_NAME);
+    expect(await swOf(conn, apduReadBinary(4, 16))).toBe('9000');
+    await conn.disconnect();
+  });
+});
+
+describe('simulator: the PaSoRi 4.0 look-alike FeliCa service (SELECT FILE, measured 2026-11-22 with a FeliCa Lite-S)', () => {
+  const answer = async (conn: CardConnection, apdu: Uint8Array): Promise<string> => {
+    const r = splitResponse(await conn.transmit(apdu));
+    return `${Array.from(r.data.subarray(0, 2), (b) => b.toString(16).padStart(2, '0').toUpperCase()).join('')}/${swHex(r.sw)}`;
+  };
+  const select = (code: number) => Uint8Array.of(0xff, 0xa4, 0x00, 0x01, 0x02, code & 0xff, code >> 8);
+  const data = hexToBytes('A0A1A2A3A4A5A6A7A8A9AAABACADAEAF');
+
+  it('FF D6 is refused (01 A6 63 8A) until 0x0009 is selected; the selection stays across connections', async () => {
+    const backend = createSimulatorBackend();
+    await backend.start(() => {});
+    backend.newTag('FELICA_LITE_S');
+    backend.setRawSession(true);
+    const conn = await backend.connect(VIRTUAL_READER_NAME);
+    expect(await answer(conn, apduReadBinary(0x01, 16))).toBe('0000/9000'); // reads with the read-only service
+    expect(await answer(conn, apduUpdateBinary(0x01, data))).toBe('01A6/638A');
+    expect(Array.from(backend.tag!.image.subarray(16, 32))).toEqual(new Array(16).fill(0));
+    expect(await answer(conn, select(0x0009))).toBe('/9000');
+    expect(await answer(conn, apduUpdateBinary(0x01, data))).toBe('/9000');
+    expect(Array.from(backend.tag!.image.subarray(16, 32))).toEqual(Array.from(data));
+    // A read-only / missing block with the read/write service: 01 A8.
+    expect(await answer(conn, apduUpdateBinary(0x0f, data))).toBe('01A8/638A');
+    expect(await answer(conn, apduReadBinary(0x0f, 16))).toBe('01A8/628A');
+    await conn.disconnect();
+    const again = await backend.connect(VIRTUAL_READER_NAME);
+    expect(await answer(again, apduUpdateBinary(0x01, new Uint8Array(16)))).toBe('/9000'); // still 0x0009
+    // A service the card does not have: the reader takes it, the card refuses everything.
+    expect(await answer(again, select(0x1234))).toBe('/9000');
+    expect(await answer(again, apduReadBinary(0x01, 16))).toBe('01A6/628A');
+    expect(backend.felicaService).toBe(0x1234);
+    expect(backend.felicaSelects).toBe(2);
+    await again.disconnect();
+  });
+
+  it('the default virtual reader (PaSoRi 3.0-like) writes FeliCa with no SELECT FILE and refuses with 91 00', async () => {
+    const backend = createSimulatorBackend();
+    await backend.start(() => {});
+    backend.newTag('FELICA_LITE_S');
+    const conn = await backend.connect(VIRTUAL_READER_NAME);
+    expect(await answer(conn, apduUpdateBinary(0x01, data))).toBe('/9000');
+    expect(await answer(conn, apduUpdateBinary(0x0f, data))).toBe('/9100');
+    await conn.disconnect();
+  });
+});
+
+describe('simulator: FeliCa Lite-S system blocks as on a real card (2026-11-22)', () => {
+  it('ID (0x82) starts with the IDm; on the PaSoRi 4.0 look-alike WCNT answers A8 with 0x0009 selected', async () => {
+    const backend = createSimulatorBackend();
+    await backend.start(() => {});
+    backend.newTag('FELICA_LITE_S');
+    backend.setRawSession(true);
+    const conn = await backend.connect(VIRTUAL_READER_NAME);
+    const id = splitResponse(await conn.transmit(apduReadBinary(0x82, 16)));
+    expect(Array.from(id.data.subarray(0, 8))).toEqual(Array.from(backend.tag!.uid.subarray(0, 8)));
+    expect(swHex(splitResponse(await conn.transmit(apduReadBinary(0x90, 16))).sw)).toBe('9000');
+    await conn.transmit(Uint8Array.of(0xff, 0xa4, 0x00, 0x01, 0x02, 0x09, 0x00));
+    const wcnt = splitResponse(await conn.transmit(apduReadBinary(0x90, 16)));
+    expect([...wcnt.data, wcnt.sw.sw1, wcnt.sw.sw2]).toEqual([0x01, 0xa8, 0x62, 0x8a]);
+    await conn.disconnect();
+  });
+});
+
+// --- `nfcts --sim-state` (2026-11-22, agent cli-commands): the virtual tag kept across processes ---
+import { parseSimState, serializeSimState, SIM_STATE_FORMAT } from '../src/main/nfc/simulator';
+import { bytesToHex as hexOf } from '../src/shared/hex';
+import { specFor as specOf } from '../src/shared/tags';
+
+describe('simulator: sim-state (exportTag / loadTag)', () => {
+  it('round-trips kind, UID and memory through the file text', async () => {
+    const a = createSimulatorBackend();
+    a.setEnabled(true, 'NTAG213');
+    a.tag!.image.set([0xca, 0xfe, 0xba, 0xbe], 4 * 4);
+    const text = serializeSimState(a.exportTag()!);
+    const parsed = parseSimState(text);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.state).toMatchObject({ format: SIM_STATE_FORMAT, version: 1, kind: 'NTAG213', uid: a.tag!.uidHex });
+
+    const b = createSimulatorBackend();
+    b.loadTag(parsed.state);
+    b.setEnabled(true, 'NTAG213'); // same kind: the loaded tag stays
+    expect(b.tag!.uidHex).toBe(a.tag!.uidHex);
+    expect(hexOf(b.tag!.image)).toBe(hexOf(a.tag!.image));
+    // And it answers on the reader like the original.
+    b.tap(true);
+    const conn = await b.connect(VIRTUAL_READER_NAME);
+    const page4 = splitResponse(await conn.transmit(apduReadBinary(4, 16)));
+    expect(hexOf(page4.data.subarray(0, 4))).toBe('CAFEBABE');
+    await conn.disconnect();
+  });
+
+  it('refuses a file that is not a sim-state (format / version / kind / sizes)', () => {
+    const good = createSimulatorBackend();
+    good.setEnabled(true, 'MIFARE_CLASSIC_1K');
+    const st = good.exportTag()!;
+    expect(parseSimState('not json')).toEqual({ ok: false, error: 'not JSON' });
+    expect(parseSimState(JSON.stringify({ ...st, format: 'x' }))).toMatchObject({ ok: false, error: 'format' });
+    expect(parseSimState(JSON.stringify({ ...st, version: 2 }))).toMatchObject({ ok: false, error: 'version' });
+    expect(parseSimState(JSON.stringify({ ...st, kind: 'NTAG999' }))).toMatchObject({ ok: false, error: 'kind' });
+    expect(parseSimState(JSON.stringify({ ...st, uid: '0102' }))).toMatchObject({ ok: false, error: 'uid' });
+    expect(parseSimState(JSON.stringify({ ...st, data: 'AA' }))).toMatchObject({ ok: false, error: 'data' });
+    expect(st.data).toHaveLength(specOf('MIFARE_CLASSIC_1K').unitCount * 32);
+    expect(parseSimState(`﻿${serializeSimState(st)}`).ok).toBe(true);
+  });
+
+  it('loading while a tag is on the reader reports it as taken off and put back', async () => {
+    const b = createSimulatorBackend();
+    const events: BackendEvent[] = [];
+    await b.start((e) => events.push(e));
+    b.setEnabled(true, 'NTAG215');
+    b.tap(true);
+    const other = createSimulatorBackend();
+    other.setEnabled(true, 'NTAG215');
+    events.length = 0;
+    b.loadTag(other.exportTag()!);
+    expect(events.map((e) => e.type)).toEqual(['card-removed', 'readers', 'card-inserted']);
+    expect(b.tag!.uidHex).toBe(other.tag!.uidHex);
   });
 });

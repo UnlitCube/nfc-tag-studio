@@ -22,6 +22,12 @@
     "**/node_modules/koffi/**",
     "**/node_modules/@koromix/**"
   ],
+  "extraFiles": [
+    {
+      "from": "build/cli/nfcts.cmd",
+      "to": "nfcts.cmd"
+    }
+  ],
   "extraResources": [
     {
       "from": "LICENSE",

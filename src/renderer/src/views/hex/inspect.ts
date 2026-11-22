@@ -8,13 +8,15 @@ import {
   felicaBlockOfUnit,
   isFelica,
   isMifare,
-  isNtag,
+  isNtag203,
+  isType2,
   mifareIsTrailer,
   mifareSectorOfBlock,
   ntagPages,
   parseAccessBits,
   regionOf,
   specFor,
+  type2Layout,
 } from '@shared/tags';
 import { readNtagConfig, readNtagLockState, describeAccess } from '@shared/tag';
 import { scanType2Tlvs } from '@shared/ndef';
@@ -88,12 +90,12 @@ function tlvLabel(lang: LanguageSetting, tag: number): { kind: SpanKind; label: 
 
 /**
  * Data-structure spans over the whole image, in absolute byte offsets.
- * NTAG: the Type 2 TLV blocks in the user area (NULL / Lock / Memory / NDEF /
- * Proprietary / Terminator) plus the NDEF message value as its own span.
+ * NTAG21x / NTAG203: the Type 2 TLV blocks in the user area (NULL / Lock / Memory /
+ * NDEF / Proprietary / Terminator) plus the NDEF message value as its own span.
  * MIFARE: sector boundaries (every trailer starts a visible divider upstream).
  */
 export function structureSpans(kind: TagKind, data: Uint8Array, lang: LanguageSetting): StructureSpan[] {
-  if (!isNtag(kind)) return [];
+  if (!isType2(kind)) return [];
   const spec = specFor(kind);
   const userStart = spec.userStartUnit * spec.unitSize;
   const area = data.subarray(userStart, userStart + spec.userBytes);
@@ -165,6 +167,102 @@ function accessLabel(lang: LanguageSetting, v: 'never' | 'A' | 'B' | 'AB' | null
   }
 }
 
+/** The Capability Container (page 3) of a Type 2 tag: NTAG21x and NTAG203 alike. */
+function ccGroup(data: Uint8Array, off: number, lang: LanguageSetting): InspectGroup {
+  const cc = data.subarray(off, off + 4);
+  const sizeBytes = cc[2] * 8;
+  const readAcc = (cc[3] >> 4) & 0x0f;
+  const writeAcc = cc[3] & 0x0f;
+  return {
+    label: L(lang, 'Capability Container（CC）', 'Capability Container (CC)'),
+    from: off,
+    to: off + 3,
+    fields: [
+      { bits: L(lang, 'バイト0', 'byte 0'), name: L(lang, 'マジックナンバー', 'Magic number'), value: hex2(cc[0]), meaning: cc[0] === 0xe1 ? L(lang, '0xE1 = NFC Forum 準拠タグ。', '0xE1 = NFC Forum formatted tag.') : L(lang, '0xE1 以外。NDEF 未フォーマットの可能性。', 'Not 0xE1: may be unformatted.'), tone: cc[0] === 0xe1 ? 'ok' : 'warn' },
+      { bits: L(lang, 'バイト1', 'byte 1'), name: L(lang, 'バージョン', 'Version'), value: hex2(cc[1]), meaning: L(lang, `上位/下位 = NFC Forum マッピングのバージョン（0x10 = 1.0）。`, 'Upper/lower nibble = mapping version (0x10 = 1.0).') },
+      { bits: L(lang, 'バイト2', 'byte 2'), name: L(lang, 'データ領域サイズ', 'Data area size'), value: `${hex2(cc[2])} → ${sizeBytes} B`, meaning: L(lang, '×8 バイトで NDEF に使える領域の大きさ。NTAG213・NTAG203=0x12/215=0x3E/216=0x6D。', '×8 bytes = usable NDEF area. NTAG213 and NTAG203=0x12, 215=0x3E, 216=0x6D.') },
+      { bits: L(lang, 'バイト3', 'byte 3'), name: L(lang, 'アクセス権', 'Access'), value: hex2(cc[3]), meaning: L(lang, `読み出し=${readAcc === 0 ? '自由' : '制限'} / 書き込み=${writeAcc === 0 ? '自由' : '制限'}（0=自由, F=禁止）。`, `read=${readAcc === 0 ? 'free' : 'restricted'}, write=${writeAcc === 0 ? 'free' : 'restricted'} (0=free, F=no access).`), tone: writeAcc === 0 ? 'ok' : 'warn' },
+    ],
+  };
+}
+
+/**
+ * NTAG203 (no CFG / PWD / PACK): static lock (page 2), CC (page 3), dynamic lock
+ * (page 40, bytes 0-1) and the 16-bit one-way counter (page 41, bytes 0-1). The
+ * locked pages come from the shared decoder (readNtagLockState: the NTAG203 data
+ * sheet's bit assignment, not checked on a tag with lock bits set - 2026-11-22).
+ */
+function ntag203Inspection(kind: TagKind, data: Uint8Array, unit: number, lang: LanguageSetting): InspectGroup[] {
+  const l = type2Layout(kind);
+  const off = unit * 4;
+  const locked = readNtagLockState(kind, data).lockedPages;
+  if (unit === l.staticLockPage) {
+    const lock0 = data[off + 2];
+    const lock1 = data[off + 3];
+    const pages = locked.filter((p) => p <= 15);
+    return [
+      {
+        label: L(lang, '静的ロックバイト', 'Static lock bytes'),
+        from: off + 2,
+        to: off + 3,
+        fields: [
+          { bits: L(lang, 'バイト2–3', 'byte 2–3'), name: L(lang, 'ロックビット', 'Lock bits'), value: `${hex2(lock0)} ${hex2(lock1)}`, meaning: L(lang, 'ページ3（CC）〜15 をロックするビット。1 にすると恒久的に書き込み禁止になり、戻せません。', 'Bits that lock pages 3 (CC) to 15. Setting a bit permanently makes that page read-only.'), tone: lock0 || lock1 ? 'warn' : 'neutral' },
+          { bits: '', name: L(lang, 'ロック済みページ', 'Locked pages'), value: pages.length ? pages.join(', ') : L(lang, 'なし', 'none'), meaning: L(lang, '静的ロックビットでロックされているページ。', 'Pages locked by the static lock bits.'), tone: pages.length ? 'warn' : 'ok' },
+        ],
+      },
+    ];
+  }
+  if (unit === l.ccPage) return [ccGroup(data, off, lang)];
+  if (unit === l.dynLockPage) {
+    const set = data[off] !== 0 || data[off + 1] !== 0;
+    const pages = locked.filter((p) => p >= 16);
+    return [
+      {
+        label: L(lang, 'ダイナミックロック', 'Dynamic lock bytes'),
+        from: off,
+        to: off + 1,
+        fields: [
+          {
+            bits: L(lang, 'バイト0–1', 'byte 0–1'),
+            name: L(lang, 'ロックビット', 'Lock bits'),
+            value: `${hex2(data[off])} ${hex2(data[off + 1])}`,
+            meaning: L(
+              lang,
+              'ページ16〜39 を 4 ページずつロックするビットと、カウンタ（ページ41）をロックするビット。1 は戻せません。バイト2〜3 は使いません。',
+              'Bits that lock pages 16 to 39 four pages at a time, and the counter (page 41). Setting them is irreversible. Bytes 2-3 are not used.',
+            ),
+            tone: set ? 'warn' : 'neutral',
+          },
+          { bits: '', name: L(lang, 'ロック済みページ', 'Locked pages'), value: pages.length ? pages.join(', ') : L(lang, 'なし', 'none'), meaning: L(lang, 'データシートのビットの割り当てで読んだ値です（ロックしたタグでは確かめていません）。', 'Read with the bit assignment of the data sheet (not checked on a locked tag).'), tone: pages.length ? 'warn' : 'ok' },
+        ],
+      },
+    ];
+  }
+  if (l.counterPage !== null && unit === l.counterPage) {
+    return [
+      {
+        label: L(lang, 'カウンタ（16 ビット）', 'Counter (16 bits)'),
+        from: off,
+        to: off + 1,
+        fields: [
+          {
+            bits: L(lang, 'バイト0–1', 'byte 0–1'),
+            name: L(lang, '片方向カウンタ', 'One-way counter'),
+            value: `${hex2(data[off])} ${hex2(data[off + 1])}`,
+            meaning: L(
+              lang,
+              '最初の書き込みが初期値になり、その後は増やすことしかできません（戻せません）。パスワードとは関係ありません。',
+              'The first write sets its start value; after that it can only be increased (irreversible). It has nothing to do with a password.',
+            ),
+            tone: data[off] || data[off + 1] ? 'info' : 'neutral',
+          },
+        ],
+      },
+    ];
+  }
+  return [];
+}
+
 function ntagInspection(kind: TagKind, data: Uint8Array, unit: number, lang: LanguageSetting): InspectGroup[] {
   const p = ntagPages(kind);
   const off = unit * 4;
@@ -187,21 +285,7 @@ function ntagInspection(kind: TagKind, data: Uint8Array, unit: number, lang: Lan
   }
 
   if (unit === 3) {
-    const cc = data.subarray(off, off + 4);
-    const sizeBytes = cc[2] * 8;
-    const readAcc = (cc[3] >> 4) & 0x0f;
-    const writeAcc = cc[3] & 0x0f;
-    groups.push({
-      label: L(lang, 'Capability Container（CC）', 'Capability Container (CC)'),
-      from: off,
-      to: off + 3,
-      fields: [
-        { bits: L(lang, 'バイト0', 'byte 0'), name: L(lang, 'マジックナンバー', 'Magic number'), value: hex2(cc[0]), meaning: cc[0] === 0xe1 ? L(lang, '0xE1 = NFC Forum 準拠タグ。', '0xE1 = NFC Forum formatted tag.') : L(lang, '0xE1 以外。NDEF 未フォーマットの可能性。', 'Not 0xE1: may be unformatted.'), tone: cc[0] === 0xe1 ? 'ok' : 'warn' },
-        { bits: L(lang, 'バイト1', 'byte 1'), name: L(lang, 'バージョン', 'Version'), value: hex2(cc[1]), meaning: L(lang, `上位/下位 = NFC Forum マッピングのバージョン（0x10 = 1.0）。`, 'Upper/lower nibble = mapping version (0x10 = 1.0).') },
-        { bits: L(lang, 'バイト2', 'byte 2'), name: L(lang, 'データ領域サイズ', 'Data area size'), value: `${hex2(cc[2])} → ${sizeBytes} B`, meaning: L(lang, '×8 バイトで NDEF に使える領域の大きさ。NTAG213=0x12/215=0x3E/216=0x6D。', '×8 bytes = usable NDEF area. NTAG213=0x12, 215=0x3E, 216=0x6D.') },
-        { bits: L(lang, 'バイト3', 'byte 3'), name: L(lang, 'アクセス権', 'Access'), value: hex2(cc[3]), meaning: L(lang, `読み出し=${readAcc === 0 ? '自由' : '制限'} / 書き込み=${writeAcc === 0 ? '自由' : '制限'}（0=自由, F=禁止）。`, `read=${readAcc === 0 ? 'free' : 'restricted'}, write=${writeAcc === 0 ? 'free' : 'restricted'} (0=free, F=no access).`), tone: writeAcc === 0 ? 'ok' : 'warn' },
-      ],
-    });
+    groups.push(ccGroup(data, off, lang));
     return groups;
   }
 
@@ -363,9 +447,9 @@ export function inspectUnit(kind: TagKind, data: Uint8Array, unit: number, lang:
   const editable = !region?.protected;
   let groups: InspectGroup[] = [];
   let summary = region?.note ?? '';
-  if (isNtag(kind)) {
-    groups = ntagInspection(kind, data, unit, lang);
-    if (unit >= spec.userStartUnit && unit <= ntagPages(kind).userLast) {
+  if (isType2(kind)) {
+    groups = isNtag203(kind) ? ntag203Inspection(kind, data, unit, lang) : ntagInspection(kind, data, unit, lang);
+    if (unit >= spec.userStartUnit && unit <= type2Layout(kind).userLast) {
       summary = L(lang, 'ユーザーデータ領域。NDEF や任意のデータを書けます。', 'User data area. Holds NDEF or arbitrary data.');
     }
   } else if (isMifare(kind)) {

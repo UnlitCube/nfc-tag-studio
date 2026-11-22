@@ -1,5 +1,5 @@
 // HW: the read -> edit -> write / save flows on a REAL reader and a REAL NTAG
-// (2026-11-13: Sony PaSoRi + a sacrificial NTAG213). Opt-in, see launch-hw.ts.
+// (2026-11-13: Sony PaSoRi + a sacrificial NTAG213; NTAG203 too since 2026-11-22). Opt-in, see launch-hw.ts.
 //
 // Through the screens, as an operator would: binary edit -> write; NDEF URL ->
 // write; backup save -> the tag changes -> "restore this tag" from the read
@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from '@playwright/test';
-import { isNtag, ntagPages, specFor } from '../../src/shared/tags';
+import { isType2, specFor, type2Layout } from '../../src/shared/tags';
 import type { ReaderStatus } from '../../src/shared/types';
 import { bridge, confirmTarget, containsUtf8, dialog, editByte, formatUid, nav, openFromHome, pageBytes, stubOpenDialog, stubSaveDialog, view } from '../e2e/helpers';
 import { t } from '../e2e/i18n';
@@ -45,7 +45,7 @@ async function readReal(hw: HwApp): Promise<Img> {
 async function writeUser(hw: HwApp, writes: { unit: number; bytes: number[] }[]): Promise<void> {
   await assertSameTag(hw);
   const spec = specFor(hw.kind);
-  const last = ntagPages(hw.kind).userLast;
+  const last = type2Layout(hw.kind).userLast;
   for (const w of writes) {
     if (w.unit < spec.userStartUnit || w.unit > last || w.bytes.length !== spec.unitSize) {
       throw new Error(`[SAFETY] ユーザー領域の外（ページ ${w.unit}）には書かない`);
@@ -80,9 +80,10 @@ async function confirmWrite(hw: HwApp, title: string, okText?: string): Promise<
 test('HW 実機の NTAG: バイナリ編集・NDEF・バックアップから戻す・NDEF の消去 → 元に戻す', async ({ hw }) => {
   test.setTimeout(240_000);
   const { app, page } = hw;
-  expect(isNtag(hw.kind), `NTAG だけが対象（置かれているのは ${hw.kind}）`).toBe(true);
+  // NTAG21x and NTAG203 (2026-11-22): the same user-memory flows (NFC Forum Type 2).
+  test.skip(!isType2(hw.kind), `NTAG（NTAG213/215/216・NTAG203）だけが対象（置かれているのは ${hw.kind}）`);
   const userFirst = specFor(hw.kind).userStartUnit;
-  const userLast = ntagPages(hw.kind).userLast;
+  const userLast = type2Layout(hw.kind).userLast;
   const timings: Record<string, number> = {};
 
   const before = await readReal(hw);

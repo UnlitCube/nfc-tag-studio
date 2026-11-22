@@ -28,7 +28,7 @@ import type { NdefRecordDraft } from '../src/shared/ndef/types';
 import { decodeToDrafts, scanType2Tlvs } from '../src/shared/ndef';
 import { factoryImage, isForbiddenUnit, specFor, type TagKind } from '../src/shared/tags';
 import { bytesToUintBE, hexToBytes } from '../src/shared/hex';
-import { createIssueEngine, type IssueRunPersistence } from '../src/main/issue/engine';
+import { beforeWriteUnits, createIssueEngine, type IssueRunPersistence } from '../src/main/issue/engine';
 import type { SavedIssueRun } from '../src/main/issue/saved-run';
 import { resumePlan } from '../src/renderer/src/views/issue/model';
 import type { NfcService } from '../src/main/nfc/contract';
@@ -317,7 +317,14 @@ class Recorder {
 }
 
 function setup(
-  opts: { log?: IssueLogEntry[]; fakeLog?: ReturnType<typeof fakeLog>; lang?: 'ja' | 'en'; removalSettleMs?: number; runStore?: IssueRunPersistence } = {},
+  opts: {
+    log?: IssueLogEntry[];
+    fakeLog?: ReturnType<typeof fakeLog>;
+    lang?: 'ja' | 'en';
+    removalSettleMs?: number;
+    runStore?: IssueRunPersistence;
+    cliReservation?: (jobId: string) => Promise<{ next: number | null; pendingSeq: number | null }>;
+  } = {},
 ) {
   const reader = new FakeReader();
   const log = opts.fakeLog ?? fakeLog(opts.log);
@@ -333,6 +340,7 @@ function setup(
     // Most tests remove a tag for good; the settle window has its own test below.
     removalSettleMs: opts.removalSettleMs ?? 0,
     runStore: opts.runStore,
+    cliReservation: opts.cliReservation,
   });
   return { reader, log, rec, engine };
 }
@@ -1383,5 +1391,385 @@ describe('issue engine: stop and retire timing (R-ISSUE-7, R-ISSUE-8)', () => {
     engine.stop();
     await rec.next('stopped');
     expect(log.entries.map((e) => `${e.uid.slice(-2)}:${e.seq}:${e.result}`)).toEqual(['8A:10:error', '8A:10:skipped', '8B:11:error', '8B:11:ok']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issueOnce: one tag per call, for the `nfcts issue` command (design-cli §5.4,
+// 2026-11-22). Same issueOne as the run; never the screen's events / state.
+// ---------------------------------------------------------------------------
+
+type OnceOpts = Parameters<ReturnType<typeof setup>['engine']['issueOnce']>[1];
+
+function onceOpts(over: Partial<OnceOpts> = {}): { events: IssueEvent[]; opts: OnceOpts } {
+  const events: IssueEvent[] = [];
+  return {
+    events,
+    opts: { signal: new AbortController().signal, placement: 'present-or-next', waitMs: 0, onEvent: (e: IssueEvent) => events.push(e), ...over },
+  };
+}
+
+describe('issueOnce (design-cli §5.4)', () => {
+  it('writes the tag already on the reader, keeps the screen out of it, and continues the job id', async () => {
+    const mem = memoryRunStore();
+    const { reader, rec, engine, log } = setup({ runStore: mem.store });
+    reader.place(uidN(0xa0));
+    const { events, opts } = onceOpts();
+    const r = await engine.issueOnce(schemaJob(10, null, 'tpl-a'), opts);
+    expect(r.outcome).toBe('issued');
+    expect(r.code).toBeNull();
+    expect(r.entry?.seq).toBe(10);
+    expect(r.job.sequence.next).toBe(11);
+    expect(r.write?.verified).toBe(true);
+    expect(r.voided).toEqual([]);
+    expect(seqOf(reader.tags.get(uidN(0xa0))!.data)).toBe(10);
+    // events went to onEvent only: not to the screen, not to getState, no "last run" saved
+    expect(events.map((e) => e.type)).toEqual(['started', 'waiting', 'reading', 'writing', 'success', 'remove-card', 'stopped']);
+    expect(rec.events).toEqual([]);
+    expect(engine.getState()).toMatchObject({ running: false, issued: 0, last: null });
+    expect(mem.saved).toHaveLength(0);
+    expect(log.entries.map((e) => `${e.seq}:${e.result}`)).toEqual(['10:ok']);
+    // the same id again continues (a stale `next` never goes back)
+    reader.remove();
+    reader.place(uidN(0xa1));
+    const r2 = await engine.issueOnce(schemaJob(10, null, 'tpl-a'), onceOpts().opts);
+    expect(r2.entry?.seq).toBe(11);
+    // and so does the screen's run of the same id (the numbers are in the shared issue log)
+    reader.remove();
+    engine.start(schemaJob(10, null, 'tpl-a'));
+    const ok = await issueTag(reader, rec, uidN(0xa2));
+    expect(ok.entry?.seq).toBe(12);
+    await engine.stopAndWait();
+  });
+
+  it("placement 'new': the tag on the reader at the start is never written; the next one is", async () => {
+    const { reader, engine } = setup();
+    reader.place(uidN(0xa3));
+    const { events, opts } = onceOpts({ placement: 'new', waitMs: 2000 });
+    const p = engine.issueOnce(schemaJob(20, null), opts);
+    await sleep(30);
+    expect(events.some((e) => e.type === 'clear-reader')).toBe(true);
+    expect(reader.writes).toEqual([]);
+    reader.remove();
+    await sleep(10);
+    reader.place(uidN(0xa4));
+    const r = await p;
+    expect(r.outcome).toBe('issued');
+    expect(r.tag?.uid).toBe(uidN(0xa4));
+    expect(reader.writes.map((w) => w.uid)).toEqual([uidN(0xa4)]);
+  });
+
+  it('no tag within waitMs = NO_CARD; a stop before writing = CANCELLED; nothing written or logged', async () => {
+    const { reader, engine, log } = setup();
+    const t0 = Date.now();
+    const r = await engine.issueOnce(schemaJob(1, null), onceOpts({ waitMs: 80 }).opts);
+    expect(r.outcome).toBe('error');
+    expect(r.code).toBe('NO_CARD');
+    expect(Date.now() - t0).toBeLessThan(1500);
+    const ctl = new AbortController();
+    const p = engine.issueOnce(schemaJob(1, null), onceOpts({ waitMs: 5000, signal: ctl.signal }).opts);
+    await sleep(20);
+    ctl.abort();
+    const c = await p;
+    expect(c.code).toBe('CANCELLED');
+    expect(reader.writes).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it('--wait 0 still waits for a tag being identified (up to the grace period)', async () => {
+    const { reader, engine } = setup();
+    reader.unidentified('detecting');
+    const p = engine.issueOnce(schemaJob(1, null), onceOpts({ waitMs: 0 }).opts);
+    await sleep(150);
+    reader.place(uidN(0xa5));
+    const r = await p;
+    expect(r.outcome).toBe('issued');
+  });
+
+  it('onBeforeWrite runs right before the first unit with the number / units, and a rejection writes nothing (FILE_ERROR)', async () => {
+    const { reader, engine, log } = setup();
+    reader.place(uidN(0xa6));
+    const seen: { uid: string; seq: number | null; rowIndex: number | null; writesSoFar: number; units: number[] }[] = [];
+    const ok = await engine.issueOnce(
+      schemaJob(30, null),
+      onceOpts({
+        onBeforeWrite: async (p) => {
+          seen.push({ uid: p.uid, seq: p.seq, rowIndex: p.rowIndex, writesSoFar: reader.writes.length, units: beforeWriteUnits(p) });
+        },
+      }).opts,
+    );
+    expect(ok.outcome).toBe('issued');
+    expect(seen).toEqual([{ uid: uidN(0xa6), seq: 30, rowIndex: null, writesSoFar: 0, units: [4] }]);
+    reader.remove();
+    reader.place(uidN(0xa7));
+    const before = log.entries.length;
+    const r = await engine.issueOnce(
+      schemaJob(30, null),
+      onceOpts({
+        onBeforeWrite: async () => {
+          throw new Error('disk full');
+        },
+      }).opts,
+    );
+    expect(r.outcome).toBe('error');
+    expect(r.code).toBe('FILE_ERROR');
+    expect(r.write).toBeNull();
+    expect(reader.writes.map((w) => w.uid)).toEqual([uidN(0xa6)]); // nothing sent to the second tag
+    expect(log.entries.length).toBe(before); // and nothing logged for it
+    expect(r.job.sequence.next).toBe(31); // its number stays for the next tag
+  });
+
+  it('a half-written tag: its number is retired at once (欠番), with the code and the write result', async () => {
+    const { reader, engine, log } = setup();
+    const A = uidN(0xa8);
+    reader.writePlan.set(A, [{ abortAfter: 1 }]);
+    reader.place(A);
+    const r = await engine.issueOnce(ndefJob({ start: 40 }), onceOpts().opts);
+    expect(r.outcome).toBe('error');
+    expect(r.write?.aborted).toBe('CARD_REMOVED');
+    expect(r.write?.written).toHaveLength(1);
+    expect(r.code).toBe('CARD_REMOVED');
+    expect(r.rejectedBeforeWrite).toBe(false);
+    expect(r.voided).toEqual([40]);
+    expect(r.job.sequence.next).toBe(41);
+    expect(r.message).toContain('No.40');
+    expect(r.message).not.toContain('同じタグをもう一度'); // no "place the same tag again" across calls
+    expect(log.entries.map((e) => `${e.seq}:${e.result}`)).toEqual(['40:error', '40:skipped']);
+  });
+
+  it('a rejection (OpError before the first unit) and a non-OpError are told apart', async () => {
+    const { reader, engine } = setup();
+    reader.writePlan.set(uidN(0xa9), [{ reject: new OpError('CARD_UNRESPONSIVE') }]);
+    reader.place(uidN(0xa9));
+    const r = await engine.issueOnce(schemaJob(50, null), onceOpts().opts);
+    expect(r).toMatchObject({ outcome: 'error', code: 'CARD_UNRESPONSIVE', rejectedBeforeWrite: true, unknownWriteError: false, write: null, voided: [] });
+    expect(r.job.sequence.next).toBe(50);
+    reader.writePlan.set(uidN(0xa9), [{ reject: new Error('bug') as unknown as OpError }]);
+    const u = await engine.issueOnce(schemaJob(50, null), onceOpts().opts);
+    expect(u).toMatchObject({ outcome: 'error', unknownWriteError: true, rejectedBeforeWrite: false });
+    expect(u.voided).toEqual([50]); // may have written: the number is never reused
+  });
+
+  it('another UID than expected: skipped, nothing written, nothing logged', async () => {
+    const { reader, engine, log } = setup();
+    reader.place(uidN(0xaa));
+    const r = await engine.issueOnce(schemaJob(1, null), onceOpts({ expectUid: uidN(0xab) }).opts);
+    expect(r).toMatchObject({ outcome: 'skipped', reason: 'expect-uid', code: 'UID_MISMATCH' });
+    expect(reader.writes).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it('duplicate / wrong kind / not blank come back with their reason and code', async () => {
+    const { reader, engine } = setup({
+      log: [{ id: 'x', jobId: 'other', jobName: 'o', at: 1, uid: uidN(0xac), kind: 'NTAG215', seq: 1, values: {}, result: 'ok', message: null }],
+    });
+    reader.place(uidN(0xac));
+    const d = await engine.issueOnce(schemaJob(1, null), onceOpts().opts);
+    expect(d).toMatchObject({ outcome: 'skipped', reason: 'duplicate' });
+    reader.remove();
+    reader.addTag(uidN(0xad), 'NTAG213');
+    reader.place(uidN(0xad));
+    const k = await engine.issueOnce(schemaJob(1, null), onceOpts().opts);
+    expect(k).toMatchObject({ outcome: 'skipped', reason: 'wrong-kind', code: 'KIND_MISMATCH' });
+    reader.remove();
+    const t = reader.addTag(uidN(0xae));
+    t.data.set([0x03, 0x03, 0xd0, 0x00, 0x00, 0xfe], 16); // something in the user area
+    reader.place(uidN(0xae));
+    const b = await engine.issueOnce(ndefJob({ requireBlank: true }), onceOpts().opts);
+    expect(b).toMatchObject({ outcome: 'skipped', reason: 'not-blank' });
+    expect(reader.writes).toEqual([]);
+  });
+
+  it('a CSV row that cannot be encoded is logged and the row moves on (no tag used); past the last row = rows-exhausted', async () => {
+    const { reader, engine, log } = setup();
+    reader.place(uidN(0xaf));
+    const rows = [{ v: 'x'.repeat(600) }, { v: 'ok' }];
+    const job = ndefJob({ text: '{{csv:v}}', rows });
+    const bad = await engine.issueOnce(job, onceOpts().opts);
+    expect(bad).toMatchObject({ outcome: 'error', reason: 'row-invalid', code: 'INVALID_INPUT' });
+    expect(bad.job.rowIndex).toBe(1);
+    expect(reader.writes).toEqual([]);
+    expect(log.entries.map((e) => e.result)).toEqual(['error']);
+    const good = await engine.issueOnce({ ...job, rowIndex: 1 }, onceOpts().opts);
+    expect(good.outcome).toBe('issued');
+    expect(good.job.rowIndex).toBe(2);
+    const done = await engine.issueOnce({ ...job, rowIndex: 2 }, onceOpts().opts);
+    expect(done).toMatchObject({ outcome: 'skipped', reason: 'rows-exhausted' });
+  });
+
+  it('BUSY both ways: issueOnce while the screen issues, and start() while an issueOnce runs', async () => {
+    const { reader, engine } = setup();
+    engine.start(schemaJob(1, null, 'screen'));
+    await expect(engine.issueOnce(schemaJob(1, null, 'cli'), onceOpts().opts)).rejects.toMatchObject({ code: 'BUSY' });
+    await engine.stopAndWait();
+    const ctl = new AbortController();
+    const p = engine.issueOnce(schemaJob(1, null, 'cli'), onceOpts({ waitMs: 5000, signal: ctl.signal }).opts);
+    await sleep(10);
+    expect(() => engine.start(schemaJob(1, null, 'screen'))).toThrow(OpError);
+    ctl.abort();
+    await p;
+    engine.start(schemaJob(1, null, 'screen')); // free again
+    await engine.stopAndWait();
+    expect(reader.writes).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-22 review of the command (issue-tests-docs)
+// ---------------------------------------------------------------------------
+
+describe("issueOnce keeps out of the screen's in-memory progress (2026-11-22 review)", () => {
+  const rowJob = (rows: Record<string, string>[], rowIndex = 0): IssueJob => ({ ...ndefJob({ text: 'M {{csv:m}}', rows }), id: 'tpl-member', rowIndex });
+
+  it("the window's engine: request.row twice in a row = issued twice (not ROWS_EXHAUSTED from the 2nd call)", async () => {
+    const { reader, engine } = setup();
+    reader.place(uidN(0xc0));
+    const r1 = await engine.issueOnce(rowJob([{ m: 'M-1' }]), onceOpts().opts);
+    expect(r1.outcome).toBe('issued');
+    reader.remove();
+    reader.place(uidN(0xc1));
+    const r2 = await engine.issueOnce(rowJob([{ m: 'M-2' }]), onceOpts().opts);
+    expect(r2).toMatchObject({ outcome: 'issued', code: null });
+    expect(ndefText(reader.tags.get(uidN(0xc1))!.data)).toBe('M M-2');
+    // the numbers still continue (from the issue log)
+    expect([r1.entry?.seq, r2.entry?.seq]).toEqual([100, 101]);
+  });
+
+  it("the row the command gives is the row written, and a command call does not move the screen's rows", async () => {
+    const { reader, rec, engine } = setup();
+    const a = [{ m: 'A1' }, { m: 'A2' }, { m: 'A3' }];
+    // the screen used 2 rows of A under this id
+    engine.start(rowJob(a));
+    await issueTag(reader, rec, uidN(0xc2));
+    await issueTag(reader, rec, uidN(0xc3));
+    await rec.next('waiting');
+    await engine.stopAndWait();
+    // the command: another CSV from its row 1 (index 0)
+    reader.place(uidN(0xc4));
+    const b = await engine.issueOnce(rowJob([{ m: 'B1' }, { m: 'B2' }, { m: 'B3' }], 0), onceOpts().opts);
+    expect(b.outcome).toBe('issued');
+    expect(ndefText(reader.tags.get(uidN(0xc4))!.data)).toBe('M B1');
+    expect(b.job.rowIndex).toBe(1);
+    reader.remove();
+    // "resume" with A continues at A3 (the command's call did not move it)
+    engine.start(rowJob(a, 0));
+    const c = await issueTag(reader, rec, uidN(0xc5));
+    expect(c.outcome).toBe('ok');
+    expect(ndefText(reader.tags.get(uidN(0xc5))!.data)).toBe('M A3');
+    expect((await rec.next('stopped')).reason).toBe('rows-exhausted');
+  });
+
+  it("a command call first, then the screen's [テンプレートで発行する] from row 1: row 1 is written (not skipped)", async () => {
+    const { reader, rec, engine } = setup();
+    reader.place(uidN(0xc6));
+    expect((await engine.issueOnce(rowJob([{ m: 'X-1' }]), onceOpts().opts)).outcome).toBe('issued');
+    reader.remove();
+    engine.start(rowJob([{ m: 'A1' }, { m: 'A2' }], 0));
+    const r = await issueTag(reader, rec, uidN(0xc7));
+    expect(r.outcome).toBe('ok');
+    expect(ndefText(reader.tags.get(uidN(0xc7))!.data)).toBe('M A1');
+    await rec.next('waiting');
+    await engine.stopAndWait();
+  });
+
+  it('the screen with another, shorter CSV under the same id starts at the row given (not past it: rows-exhausted)', async () => {
+    const { reader, rec, engine } = setup();
+    engine.start(rowJob([{ m: 'A1' }, { m: 'A2' }, { m: 'A3' }]));
+    for (const n of [0xc8, 0xc9, 0xca]) await issueTag(reader, rec, uidN(n));
+    expect((await rec.next('stopped')).reason).toBe('rows-exhausted');
+    engine.start(rowJob([{ m: 'B1' }, { m: 'B2' }], 0));
+    const r = await issueTag(reader, rec, uidN(0xcb));
+    expect(r.outcome).toBe('ok');
+    expect(ndefText(reader.tags.get(uidN(0xcb))!.data)).toBe('M B1');
+    expect(r.entry?.seq).toBe(103); // the numbers continue all the same
+    await rec.next('waiting');
+    await engine.stopAndWait();
+  });
+});
+
+describe("the screen's start consults the command's progress (cliReservation, 2026-11-22 review)", () => {
+  const tplJob = (start = 1) => schemaJob(start, null, 'tpl-member');
+
+  it("the command's next number counts (max with the log)", async () => {
+    const asked: string[] = [];
+    const { reader, rec, engine } = setup({
+      cliReservation: async (id) => {
+        asked.push(id);
+        return { next: 8, pendingSeq: null };
+      },
+    });
+    engine.start(tplJob(1));
+    const r = await issueTag(reader, rec, uidN(0xd0));
+    expect(r.entry?.seq).toBe(8);
+    expect(asked).toEqual(['tpl-member']);
+    await rec.next('waiting');
+    await engine.stopAndWait();
+  });
+
+  it('a number the command was writing when it ended (pending, not in the log): the run does not start and says why; nothing read or written', async () => {
+    const { reader, rec, engine, log } = setup({ cliReservation: async () => ({ next: 5, pendingSeq: 5 }) });
+    reader.place(uidN(0xd1));
+    engine.start(tplJob(1));
+    const started = await rec.next('started');
+    expect(started.job.sequence.next).toBe(5);
+    const err = await rec.next('error');
+    expect(err.entry).toBeNull();
+    expect(err.message).toContain('No.5');
+    expect(err.message).toContain('--resolve-pending void');
+    const stopped = await rec.next('stopped');
+    expect(stopped).toMatchObject({ reason: 'error', issued: 0 });
+    expect(rec.events.map((e) => e.type)).toEqual(['started', 'error', 'stopped']);
+    expect(reader.reads).toEqual([]);
+    expect(reader.writes).toEqual([]);
+    expect(log.entries).toEqual([]);
+    expect(engine.getState().running).toBe(false);
+    // the engine is free again (no BUSY left behind)
+    expect((await engine.issueOnce(schemaJob(1, null, 'other'), onceOpts().opts)).outcome).toBe('issued');
+  });
+
+  it('English: the reason is English', async () => {
+    const { rec, engine } = setup({ lang: 'en', cliReservation: async () => ({ next: 5, pendingSeq: 5 }) });
+    engine.start(tplJob(1));
+    const err = await rec.next('error');
+    expect(err.message).toMatch(/^The command \(nfcts issue\) ended while writing No\.5/);
+    expect(err.message).not.toMatch(JAPANESE);
+  });
+
+  it('a pending the log has settled (issued or retired) does not stop the run; the log decides the number', async () => {
+    const settled: IssueLogEntry = { id: 'p', jobId: 'tpl-member', jobName: 'x', at: 0, uid: uidN(0x10), kind: 'NTAG215', seq: 5, values: {}, result: 'skipped', message: '欠番' };
+    const { reader, rec, engine } = setup({ log: [settled], cliReservation: async () => ({ next: 5, pendingSeq: 5 }) });
+    engine.start(tplJob(1));
+    const r = await issueTag(reader, rec, uidN(0xd2));
+    expect(r.entry?.seq).toBe(6);
+    await rec.next('waiting');
+    await engine.stopAndWait();
+  });
+
+  it('an unreadable progress file stops the run with the reason; no cliReservation = the run as before', async () => {
+    const broken = setup({
+      cliReservation: async () => {
+        throw new Error('EBUSY');
+      },
+    });
+    broken.engine.start(tplJob(1));
+    expect((await broken.rec.next('error')).message).toContain('cli-issue-progress.json');
+    expect((await broken.rec.next('stopped')).reason).toBe('error');
+    const plain = setup();
+    plain.engine.start(tplJob(1));
+    const r = await issueTag(plain.reader, plain.rec, uidN(0xd3));
+    expect(r.entry?.seq).toBe(1);
+    await plain.rec.next('waiting');
+    await plain.engine.stopAndWait();
+  });
+
+  it('step 0 (every tag the same number): a pending does not stop the run', async () => {
+    const { reader, rec, engine } = setup({ cliReservation: async () => ({ next: 7, pendingSeq: 7 }) });
+    const j = tplJob(7);
+    j.sequence = { start: 7, step: 0, next: 7 };
+    engine.start(j);
+    const r = await issueTag(reader, rec, uidN(0xd4));
+    expect(r.entry?.seq).toBe(7);
+    await rec.next('waiting');
+    await engine.stopAndWait();
   });
 });

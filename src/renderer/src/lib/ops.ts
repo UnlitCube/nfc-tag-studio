@@ -18,12 +18,14 @@
 //  - busyOp is set once the operator confirmed (no "writing..." behind a dialog);
 //    a write success shows no toast (the result stays in LastWriteCallout).
 import type { ErrorCode, LanguageSetting, ReadOptions, TagImage, UnitStatus, UnitWrite, WriteRequest, WriteResult } from '@shared/types';
-import { isMifare, isProtectedUnit, specFor } from '@shared/tags';
+import { isMifare, isNtag, isProtectedUnit, ntagPages, specFor } from '@shared/tags';
+import { bytesToHex } from '@shared/hex';
 import type { TagKind } from '@shared/tags';
 import { errorMessage } from '@shared/errorMessages';
 import { AppError, api, errorText } from './api';
 import { beep } from './sound';
 import { formatUid, idName, kindLabel } from './format';
+import { protectionTakesEffectNextRead } from './readerState';
 import { unitCount, unitList } from './units';
 import { dirtyUnits, docOf, errorToast, useAppStore } from '../store/app';
 import type { DocOwner, TagDoc, WriteOutcome } from '../store/app';
@@ -235,7 +237,10 @@ export interface WriteUi {
    * duplicating the open document onto several other tags).
    */
   refresh?: boolean;
-  /** ReadOptions for the refresh read. */
+  /**
+   * ReadOptions for the refresh read. An NTAG password in it is replaced when the
+   * write reached the PWD page (readbackOptions - D16 review RAW-1).
+   */
   readOptions?: ReadOptions;
   /**
    * The tag being written, shown in the confirmation (kind + UID) so the operator
@@ -280,6 +285,52 @@ export interface WriteUi {
    * re-reads after the write (`refresh` is ignored for the others).
    */
   doc?: DocOwner | null;
+}
+
+/**
+ * The NTAG password of the tag after this write (2026-11-22 review D16-RAW-1):
+ *  - undefined: the write did not touch the PWD page (the password is as it was);
+ *  - the new PWD (8 hex digits) when main reports the page written;
+ *  - null when the page was in the request but not confirmed written (refused, not
+ *    tried, the write stopped, or an ACK the reader could not confirm) - which
+ *    password the tag has now is not known. Pure.
+ */
+export function ntagPasswordAfterWrite(req: WriteRequest, res: WriteResult): string | null | undefined {
+  if (!isNtag(req.kind)) return undefined;
+  const pwdPage = ntagPages(req.kind).pwd;
+  const w = req.writes.find((x) => x.unit === pwdPage);
+  if (!w) return undefined;
+  const written = (res.written ?? []).includes(pwdPage) && !(res.failed ?? []).some((f) => f.unit === pwdPage);
+  return written && w.data.length === 4 ? bytesToHex(w.data) : null;
+}
+
+/**
+ * The write tried the NTAG PWD page but main does not report it written (refused,
+ * or an ACK the reader could not confirm - ntagPasswordAfterWrite is null): the
+ * tag's password is now either the old one or the new one (2026-11-22 review N1).
+ * A page the write never tried (notAttempted) did not change it. Pure.
+ */
+export function ntagPasswordUnknownAfterWrite(req: WriteRequest, res: WriteResult): boolean {
+  if (ntagPasswordAfterWrite(req, res) !== null) return false;
+  return !(res.notAttempted ?? []).includes(ntagPages(req.kind).pwd);
+}
+
+/**
+ * The options of the re-read after a write (D16-RAW-1, AUTHLIM). A write that
+ * changed the NTAG password must not be read back with the OLD one: the tag would
+ * count it as a wrong try (with AUTHLIM = 1, one click locked the tag out for good).
+ * So a password in the options becomes the new PWD when the page was written, and
+ * is left out when it is not known whether it was (the protected pages then read
+ * 'denied'). A re-read without a password stays without one. Pure.
+ */
+export function readbackOptions(req: WriteRequest, res: WriteResult, readOptions: ReadOptions | undefined): ReadOptions {
+  const base: ReadOptions = readOptions ?? { ntagPassword: req.ntagPassword, mifareKeyIds: req.mifareKeyIds };
+  if (!base.ntagPassword) return base;
+  const after = ntagPasswordAfterWrite(req, res);
+  if (after === undefined) return base;
+  const rest: ReadOptions = { ...base };
+  delete rest.ntagPassword;
+  return after === null ? rest : { ...rest, ntagPassword: after };
 }
 
 /** Errors main raises BEFORE writing anything (the tag is untouched). */
@@ -560,7 +611,7 @@ export function buildWriteOutcome(
   req: WriteRequest,
   res: WriteResult,
   notes: DocNote[],
-  opts: { lang: LanguageSetting; now: number; reactivateAfter?: boolean; successTitle?: string; docKind?: TagKind | null },
+  opts: { lang: LanguageSetting; now: number; reactivateAfter?: boolean; reactivateNext?: boolean; successTitle?: string; docKind?: TagKind | null },
 ): WriteOutcome {
   const l = opts.lang;
   const k = req.kind;
@@ -620,6 +671,8 @@ export function buildWriteOutcome(
     const rereadFailed = notes.some((x) => x.key === 'rereadFailed' || x.key === 'rereadFailedMarked' || x.key === 'rereadFailedStale' || x.key === 'rereadOtherTag');
     tone = !res.verified && rereadFailed ? 'warn' : 'ok';
   }
+  // Review N1: which password the tag has now is not known - say so (AUTHLIM: each wrong try counts).
+  if (ntagPasswordUnknownAfterWrite(req, res)) lines.push(translate(l, 'op.write.pwdUnknown'));
   for (const n of notes) lines.push(noteLine(n, k, opts.docKind ?? null, l));
   return {
     at: opts.now,
@@ -629,6 +682,7 @@ export function buildWriteOutcome(
     uid: res.uid || req.expectedUid || '',
     kind: k,
     reactivate: !!opts.reactivateAfter && a.okWritten.length > 0,
+    ...(opts.reactivateAfter && opts.reactivateNext && a.okWritten.length > 0 ? { reactivateNext: true } : {}),
     ...(retry ? { retry: true } : {}),
   };
 }
@@ -729,7 +783,9 @@ export async function writeWithConfirm(req: WriteRequest, ui: WriteUi): Promise<
     const mustConfirm = ui.dangerous || !!ui.typeToConfirm || (!ui.skipConfirm && (st.settings.confirmBeforeWrite || texts.force));
     if (mustConfirm) {
       const details = [...(ui.details ?? []), translate(l, 'op.write.confirm.keepPlaced')];
-      if (ui.reactivateAfter) details.push(translate(l, 'op.write.confirm.reactivate'));
+      if (ui.reactivateAfter) {
+        details.push(translate(l, protectionTakesEffectNextRead(st.reader, req.kind) ? 'op.write.confirm.reactivateNext' : 'op.write.confirm.reactivate'));
+      }
       const ok = await st.confirm({
         title: ui.title,
         message: ui.message,
@@ -777,7 +833,7 @@ export async function writeWithConfirm(req: WriteRequest, ui: WriteUi): Promise<
     let readback: TagImage | null = null;
     if (refresh) {
       try {
-        const img = await api.readTag(ui.readOptions ?? { ntagPassword: req.ntagPassword, mifareKeyIds: req.mifareKeyIds });
+        const img = await api.readTag(readbackOptions(req, res, ui.readOptions));
         // An interrupted re-read is not a trustworthy picture of the tag (CARD-4).
         readback = countUnitStatus(img.unitStatus).error > 0 ? null : img;
       } catch {
@@ -807,6 +863,7 @@ export async function writeWithConfirm(req: WriteRequest, ui: WriteUi): Promise<
         lang: l,
         now: Date.now(),
         reactivateAfter: ui.reactivateAfter,
+        reactivateNext: protectionTakesEffectNextRead(useAppStore.getState().reader, req.kind),
         successTitle: ui.successTitle,
         docKind: docBefore?.image.kind ?? null,
       }),

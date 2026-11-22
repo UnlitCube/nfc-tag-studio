@@ -22,7 +22,7 @@
 | ビルド | `npm run build`（`out/`） |
 | 起動スモーク（スクショ） | `npm run build && node scripts/smoke-launch.cjs <png>` |
 | E2E | `npm run e2e`（Playwright、`out/` を読む） |
-| 実機での書き込みの確認（捨ててよいタグだけ） | `NFCTS_HW_WRITE_UID=<そのタグの UID>` を付けて `npm run hw:write`（`tests/hw`。UID が違えば何も書かずに止まる。書くのはユーザー領域だけで、最後に元へ戻す） |
+| 実機での書き込みの確認（捨ててよいタグだけ） | `NFCTS_HW_WRITE_UID=<そのタグの UID>` を付けて `npm run hw:write`（`tests/hw`。UID が違えば何も書かずに止まる。書くのはユーザー領域だけで、最後に元へ戻す。完全初期化は PWD・PACK も書く。パスワード保護をかけて外す `hw-ntag-rawsession`（PaSoRi 4.0 だけ）は `NFCTS_HW_ALLOW_PASSWORD=1` も要る。落ちて保護が残ったときの戻し方はその spec の先頭。FeliCa Lite-S は IDm を指定して `hw-felica`（S_PAD だけ書く）。置いたタグの種類に合わない spec は飛ばす） |
 | 配布物 | `npm run dist:win`（build → `notices:check` → portable の exe と zip。出力先は `release/`。作る前に `npm ci` で lock とそろえる＝下の罠） |
 | パッケージ版の起動の確認 | `npm run smoke:packaged`（`release/win-unpacked` を起動。画面・橋・PC/SC（koffi）の読み込みを見る。`unavailable` は失敗） |
 | 第三者のライセンスの通知 | `npm run build && npm run notices`（作る）／`npm run notices:check`（CI。古い・許可の外のライセンスで落ちる） |
@@ -30,6 +30,9 @@
 | 文書の検査 | `npm run docs:check`（README・docs・wiki・.github のリンク、個人の環境の値） |
 | Pages のサイト | `npm run site:build`（`site/` + `docs/images` → `site-dist/`） |
 | README・Wiki・Pages の画面のキャプチャ | `npm run shots`（仮想リーダーだけ。`docs/images/<ja|en>/`） |
+| ほかのアプリから使うコマンド（開発） | `npm run cli -- <コマンド> …`（`scripts/run-cli.cjs`。開発専用の userData `%LOCALAPPDATA%\nfc-tag-studio-dev-cli`。機械で読むなら `npm run --silent cli -- …`。正は `docs/CLI.md`、決定は D17〜D20） |
+| コマンドの起動スモーク | `npm run smoke:cli`（build → 窓なし・仮想リーダーだけ・koffi の番人つき）。パッケージ版は `npm run dist:dir` の後に `npm run smoke:cli-packaged`（fuse つきの exe・`nfcts.cmd`） |
+| 実機でのコマンドの確認 | `NFCTS_HW_WRITE_UID=<UID か IDm> npm run hw:cli`（一時の userData。書くのはユーザー領域だけで最後に戻す）。`NFCTS_HW_CLI_WITH_GUI=1` で、画面に任せる流れ（窓が 2 回開く）も |
 
 公開とリリースの手順は `docs/RELEASING.md`。CI は `.github/workflows/`（ci = 毎 push の軽い検査・Linux、release = タグで Windows の E2E とパッケージ、pages・wiki = Public になってから動く）。Wiki の正はリポジトリの `wiki/`。
 
@@ -94,6 +97,61 @@
 - **storage 方式では種別を CC（page 3）から判定**（GET_VERSION が使えない）。`identifyWith` は version→CC→ATR の順でフォールバック。NTAG215 の CC は `E1 10 3E 00`（size 0x3E）。
 - **仮想リーダーの自動選択**: 実機リーダーが接続されていると `activeReaderName` が実機を優先し、シミュレータのテストが実機のカードを読んで落ちる（環境依存の flake）。→ 仮想リーダーが「有効 かつ タグ在り」のとき自動選択で優先する（実機を使うときは明示選択）。これでハードの有無に関係なくテストが決定的。
 - 実測: PaSoRi 経由で本物の NTAG215 を 135 ページ全て読み取り成功（denied 0）。書き込みは実機で未実施（ユーザーの実物タグのため）。
+
+## Sony PaSoRi 4.0（2026-11-22、`SONY FeliCa Port/PaSoRi 4.0 0`・USB PID 0DC9、D16）
+
+- **ふだんは storage のまま（3.0 と同じ経路）**。識別 約 0.12 秒（CC）・自動読み取り 約 0.2 秒。storage の擬似 APDU は 3.0 と同じ（4 バイト読みは `6C 10`）。Direct Transmit は `6A 81`。
+- **生コマンドは「raw session」で、運用者の明示の操作だけ**（パスワードを入れた読み書き・ホームの［詳しく調べる］）。D16 の決定と理由は `docs/UX-REWORK-2026-11.md`、意味の約束は `docs/DESIGN.md` §3.1、実測の hex はスキル `nfc-pcsc-tags` の references/readers.md。
+  - 送り方: `SCARD_SHARE_DIRECT`（プロトコル 0）の接続 + `SCardControl(SCARD_CTL_CODE(3500))` で Start（`FF C2 00 00 02 81 00`）→ Switch Protocol A 層 3（`FF C2 00 02 04 8F 02 00 03`、選び直し・CRC をリーダーに任せる）→ exchange（タイマー DO `5F 46 04` を付ける）→ End（`82 00`）。
+  - **共有の接続の `SCardTransmit` でセッションを始めると、接続が死に End を送れず、リーダーはタグを検出しなくなる**（2026-11-22 に一度そうなった。DIRECT で End を送ると戻る）。共有の接続で `FF C2 00 00` / `FF C2 00 02` を送らない（バックエンドと transmitApdu の両方で断る）。起動時、空に見える 4.0 には DIRECT で End を 1 回送って回復する。
+  - セッション中は storage の擬似 APDU（`FF CA`・`FF B0`）が `69 85`。UID は READ 00 から（BCC を確かめる）。**AUTH0≦2 かつ PROT=1 のタグは、UID のページまで保護されるので読めない**（パスワードを UID の確認より前に送らない）。
+  - **WRITE の ACK と NAK は、どちらも `63 00` で返る**（4 ビットの応答に CRC が無い）。直後の READ が通る＝タグは活性のまま＝ACK。NAK の後のタグは IDLE で、次の命令は `64 01`（無応答）→ 選び直す。誤った PWD_AUTH は `64 01`。受信の CRC を切る DO `90 02` は `6A 80` で断られる。
+  - **DIRECT の接続を開いた瞬間から Windows はタグを EMPTY と見る**。イベントの回数はセッション中に +1、切断で +1、約 0.45 秒後の PRESENT で +1。戻った後 約 0.2〜0.5 秒は Windows 自身がタグを調べる（INUSE が立ち、DIRECT は `SHARING_VIOLATION`、共有の接続は `REMOVED_CARD` を返す）。バックエンドは、セッション中と End の後に PRESENT が 0.8 秒続くまで、リーダーを「置かれたまま」に見せる（アプリの中では、戻った直後にもう一度 EMPTY が出て次のセッションが NO_CARD になった。外のプロセスからの 1 ms 刻みの記録では見えなかった）。
+- **storage の経路でも 3.0 と違う所がある**: パスワード保護のページへの `FF B0` / `FF D6` は `6A 82`（3.0 は `63 00`）で、**その後は同じ接続の中ですべて `6A 82`**（タグが IDLE。`FF CA` はキャッシュで返る。`SCardReconnect` の LEAVE・RESET では戻らず、UNPOWER か新しい接続で戻る）。直す前は、保護タグの自動読み取りが「途中で離れた」、パスワード無しの書き込みが「応答しない」になっていた → `ReaderIo` が 4.0 の `6A 82` を拒否と読み、在否の確認をせず、照合は新しい接続で読む → `tests/nfc-rawsession-integration.test.ts`（シミュレータの 4.0 のふりも `6A 82` と IDLE を真似る。外すと落ちることを確認）。
+- **storage で断られた後の「新しい接続」は、50 ms 以上あけて開く**（2026-11-22 実測）: 断られた接続を閉じてすぐ（1 ms で接続が返る）開くと、タグは IDLE のまま `6A 82`。50 ms 以上あけると接続に 110〜160 ms かかってリーダーがタグを起こし直し、読める → `service.ts` の `reopenAfterRefusal` は 150 ms 待ち、断られたらもう 1 回だけ試す（実機の hw で、待ちが無いと保護タグの読み取りが CARD_REMOVED で落ちた）。
+- **認証なしの READ が AUTH0 をまたぐと、0 ページ目へ巻き戻って返る**（NAK にならない。セッションの READ も storage の `FF B0` も、2026-11-22 実測）。AUTH0 が 4 の倍数でないと、境目の 4 ページ組の後半に UID が「読めた」として入る（リーダーを問わない前からの不具合）→ readNtag で直した（スキル `nfc-pcsc-tags` の tags.md）。セッションを開いていない 4.0 への End は `C0 03 00 90 00`（害なし）。
+- **実機での確認（2026-11-22、捨ててよい NTAG213）**: `npm run hw:write` の 4 本が通過（`hw-ntag-rawsession` は［詳しく調べる］0.18 秒、パスワードの保護をかける → 無しでは読めない・書けない → ありで読める・書ける → 誤ったパスワード → 工場出荷時の保護と元の中身に戻す。パスワード付きの読み書きは前のセッションの戻り待ちを含めて約 1.3 秒）。画面の［詳しく調べる］は押してから 0.21 秒で型番と署名が出て、2.5 秒後もタグは「置かれたまま」。MIFARE は 4.0 で未確認。
+- **FeliCa Lite-S は、4.0 では `SELECT FILE` でサービスを選ばないと書けない**（2026-11-22、捨ててよい Lite-S で実測）: `FF B0` は 3.0 と同じに読めるが、`FF D6` はどのブロックも `01 A6 63 8A`（カードの状態フラグ 2 バイト + SW。A6 =「サービスコードリストの誤り」）。`FF A4 00 01 02 09 00`（読み書きのサービス 0x0009、LE）を送ると書ける。断りの形は、読み `<フラグ> 62 8A`・書き `<フラグ> 63 8A`（3.0 は `91 00` だけ）。存在しない・書けないブロックは `01 A8`。断った後もカードは IDLE にならない（NTAG と違う）。直す前は、4.0 で FeliCa に書くと必ず「タグに書き込めませんでした」になった。
+  - **選んだサービスはリーダーの中に残り続ける**（切断・新しい接続・`SCardReconnect(UNPOWER)`・`SCardDisconnect(UNPOWER)` をまたいで。カードを持ち上げて置き直しても残る＝カードをまたぎ、ほかのアプリにも効く。2026-11-22 に 0x0009 を選んで約 0.7 秒持ち上げて置き直し、D_ID がまだ `01 A8` だった。USB の抜き差しで戻るかは未確認）。リーダーは無いサービス（0x1234）でも `90 00` で受け、その後の読み書きがすべて `01 A6` になる。0x0009 を選んでいると、D_ID（0x83）・WCNT（0x90）・CRC_CHECK（0xA0）の読み取りが `01 A8`（S_PAD・REG・MC・ID・SYS_C・CKV は読める）。最初に見た状態は 0x000B（読み取り専用）と同じふるまい。
+  - → `felica.ts` の `felicaWrongService`: `A6` で断られたら、読みは 0x000B・書きは 0x0009 を選んで 1 回だけやり直す。4.0 では FeliCa の書き込みのたびに、終わりに 0x000B へ戻す（選ばずに書けたときも。途中でタグが離れて戻せなかった 0x0009 も、次の書き込みで戻る＝2026-11-22 のレビューで、自分が選んだときだけ戻す形では残り続けると分かった）。3.0 は断りが `91 00` なので、この経路を通らず `FF A4` を一度も受けない。FeliCa の書き込みの断りは、どのリーダーでも `WRITE_FAILED`（4.0 の `63 8A` を `ACCESS_DENIED`＝「パスワードまたは鍵が必要」と読まない）→ `tests/nfc-rawsession-integration.test.ts` の「Sony PaSoRi 4.0 + FeliCa Lite-S」（シミュレータの 4.0 のふりもサービスを持つ。書きのやり直し・読みのやり直し・断りの言葉・戻すこと、どれも外すと落ちることを確認）・`tests/nfc-simulator.test.ts`。
+  - 実機: `NFCTS_HW_WRITE_UID=<その Lite-S の IDm> npm run hw:write` の `hw-felica`（自動読み取り・バイナリ編集・バックアップから戻す（文書・ファイル）・消去 → 元に戻す）が通った。ほかのアプリが 0x090F を残した状態からでも通り、終わった後のリーダーは 0x000B。押してから結果が出るまで、書き込み＋照合 1.0〜1.2 秒・消去 1.4〜1.7 秒（確認ダイアログの 0.4 秒の待ちを含む）。WCNT は成功した書き込みごとに 1 増える（戻せない）。
+  - **書込保護は、次の接続で効く**（2026-11-22、潰してよいと了承を得た Lite-S の S_PAD13 で実測。3.0 は物理的な置き直しでしか効かなかった）: MC[8:12] = `00 20 00 20` を書く（`90 00`、読み戻すとすぐマスクが見える）→ 同じ接続ではまだ S_PAD13 に書ける → 切断して新しい接続（200 ms 後）から `01 A8 63 8A` で断られる（UNPOWER の後も同じ）。マスクを 0 に戻す書き込みは `90 00` を返すが MC は変わらない（一方向）。保護していないブロックはずっと書ける。→ FeliCa の保護の言葉を、4.0（`ReaderStatus.activeRawSession`）では「次に読み書きしたときから有効（置き直す必要はない）」にした（`readerState.ts` の `protectionTakesEffectNextRead`。NTAG の AUTH0 を storage で書いたときに 4.0 で次の接続から効くかは未測定なので、NTAG は「置き直す」のまま）→ `tests/renderer-core.test.ts`。`hw-felica` は MC で保護されたブロックを避けて書き、消去が保護ブロックを外すこと・保護ブロックへの書き込みが `WRITE_FAILED` でカードは置かれたままなことも見る。
+- 画面の操作の時間は 3.0 のときより 3〜5 割長い（書き込み＋照合 0.6〜0.8 秒）。リーダーの I/O は読み 16 バイト 4.5 ms・書き 1 ページ 8 ms なので、差の原因は未切り分け。
+- アプリの transparent 方式（ACS などの機）は、応答の `C0` を `<位置> <SW1> <SW2>` として読むように直した（前は SW1 を status と読み、成功の `C0 03 00 90 00` を失敗にしていた。シミュレータも同じ誤りで嘘の緑だった）。セッションを始めない点は未対応で、ACS の実機は未確認。
+
+## ほかのアプリから使うコマンド（2026-11-22、D17〜D20。正は `docs/CLI.md`）
+
+- **入口は配布物と同じ exe の `--cli --`**（`src/main/index.ts` の最初の分岐 → `cli/run.ts`。窓・IPC・`requestSingleInstanceLock` を使わない）。fuse が `runAsNode: false` なので `ELECTRON_RUN_AS_NODE` の包みは使えない。portable の exe（毎回展開・stdout が届かない見込み）は断る。人が cmd から打つ用に zip の根に `nfcts.cmd`（ASCII・CRLF。`.gitattributes` の `*.cmd text eol=crlf`）。
+- **Electron の GUI の exe を子プロセスで使うときの実測（2026-11-22、設計の審査の試作）**:
+  - stdout の先頭に Electron が `\r\n` を 1 つ出す（JSON の空白として読める。行ごとに読む呼び手は空行を飛ばす）。
+  - `process.stdin` はパイプの中身を 0 バイトしか受け取らない → 標準入力は `fs.readFileSync(0)`（→ `tests/cli-io.test.ts`）。
+  - argv のどこかに `--type=renderer` などがあると JS が動く前に落ちる（0x80000003）→ `--cli` の後の `--` を必須にし、外から受けた文字列は `--request` で渡させる。
+  - PowerShell 5.1 は出力を変数に受けないと終わりを待たず、UTF-8 の日本語が化ける → JSON は既定で U+0080 以上を `\uXXXX` に逃がす。対話の cmd で exe を直接打つと待たない → `nfcts.cmd`。
+  - Node 18.20.2 以降は `shell` なしで `.cmd` を spawn できない（CVE-2024-27980）→ プログラムは exe を直接起こす（`docs/CLI.md` の例）。
+  - `app.whenReady` の前の `app.exit` では Node の `exit` イベントが出ない（smoke の koffi の番人が記録を残せなかった。`scripts/smoke-cli.cjs` の `early`）。
+  - stdout は `process.stdout.write(s, cb)` の `cb` の中で `app.exit`（先に exit すると大きな出力が切れる）。
+- **リーダーの持ち主は PC 全体で 1 つの名前付きパイプ**（`\\.\pipe\nfc-tag-studio.reader-owner`、`services/reader-owner.ts`）。画面のアプリはパッケージ版（`pcscEnabled`）で起動時に取り（最大 15 秒待つ）、コマンドの要求を `cli/gui-server.ts` で実行する（`via: gui`）。E2E（`NFCTS_NO_PCSC=1`）は取らない。実測（2026-11-22、担当 1）: Windows の名前付きパイプは半分だけ閉じる（`socket.end()`）と両方向とも閉じて返事が EPIPE → 取り消しは `{"op":"cancel"}` の行で送る。既定の DACL は作った人・SYSTEM・Administrators がフル、Everyone は読むだけ（ほかのユーザーは要求を書き込めない）。
+- **敵対的レビュー（2026-11-22、5 観点＋反証、38 件中 37 件が確認・ありうる）で直したもの**（どれも外すと落ちるテストつき）:
+  - 画面に任せる前に、**同じ userData を使っていることを証明**させる（userData の `owner-secret` で作った答え）。前は `--user-data-dir` や `npm run cli` の分離が画面に任せると黙って無視され、本物の台帳で実行された。ほかのユーザーがパイプ名を先に取っても、要求（パスワードを含みうる）を受け取れない → 合わなければ 3（`gui-other-data`）。
+  - 画面がコマンドの要求を実行している間は、画面の書き込みと一括発行の開始を断る（逆も）。前は同じタグに両方が書けた。画面の仮想リーダーで、`--simulator` でない要求を実行しない（`gui-virtual-reader`）。
+  - `read --kind` は識別できなかったタグにだけ当て、終わったら解除する。前は画面に任せると手の指定が残り、続く `write-units` が別の種類の配置で保護の関門を通らずにロックのページを書けた。識別は IC カードを手の指定より先に判定する（前は IC カードに `FF B0` を送っていた）。種類が手の推測のタグには書かない（`manual-kind`）。
+  - MIFARE のトレーラのアクセス条件 000・100・110・111・010 は「アクセス条件を二度と変えられない」＝取り消せない（`risk.ts` の専用の表。`mifare.ts` の TRAILER_TABLE は 000 を A、100 を B と簡略化している）。
+  - 断られたパスワードは、推測でなく service が返す PWD_AUTH の答え（`TagImage.ntag.auth`・`WriteResult.ntagAuth`）で記録し、**画面の操作も同じファイル（`refused-passwords.json`）を使う**（前は書き込みだけ保護した NTAG・AUTH0=FF で記録されず、ループで AUTHLIM を使い切れた）。置き直しても再送しないので、画面のバイナリ編集に［記録を消す］（`forgetRefusedPasswords`）を足した。
+  - 最初の単位を送っている途中でタグが離れたら、20（書きかけ）。前は 19（何も書いていない）だった。
+- **PC/SC のバックエンドは、リーダーの一覧を「service ok」より先に出す**（逆だと一瞬「ok でリーダー 0 台」になり、コマンドの `list-readers` が 4.0 の上にタグがあるのに `no-readers` を返した）→ `tests/pcsc-backend.test.ts` の「the first reader list comes BEFORE」（逆の順で落ちることを確認）。
+- **コマンドの service は番兵の名前（`CLI_PENDING_READER`）で作る**: リーダーを決めるまで識別の APDU が 0。非接触でない機器は名前で指定されても断る（I6）→ `tests/cli-reader-pick.test.ts`（番兵を外すと落ちることを確認）。
+- **実機での確認（2026-11-22、PaSoRi 4.0 + 捨ててよい FeliCa Lite-S）**: `hw:cli` が通過（読む・書いて照合・別の UID で 15 と中身が変わらない・3 回続けて読む・元に戻して全ブロック一致・画面を開いて `via: gui`・待っているコマンドが画面の起動で `gui-handover`）。1 回の起動で 読み取り 約 0.75〜0.88 秒・書き込み＋照合 約 0.9 秒・画面に任せた読み取り 約 1.1 秒。パッケージ版（fuse つき）でも stdout・標準入力・終了コード・先頭の空行は開発の exe と同じで、起動は約 0.3 秒、renderer の子プロセスは 0。NTAG・一括発行の `issue` は実機で未確認（仮想リーダーの単体と smoke だけ）。
+
+## NTAG203（2026-11-22 追加。本物の NTAG203 + PaSoRi 4.0）
+
+- **CC（`E1 10 12 00`）と ATR が NTAG213 と同じ**。直す前は NTAG213 と取り違え、ページ 41（片方向のカウンタ）を CFG0 と読んで AUTH0 = 0（全部がパスワード保護）と出し、存在しないページ 42〜44 を `denied` にしていた（読むだけで確認）。上級者モードの設定の編集はページ 41 に書きえた。
+- **見分け方（`service.ts` の identifyWith）**: CC が 0x12 なら、GET_VERSION の答え（raw のリーダー。NTAG203 は応答しない）と、ページ 40 からの 16 バイト読み（`FF B0 00 28 10`）の後ろ 8 バイトがページ 0・1 と一致する（終わりで UID へ巻き戻る）かで決める。読みが断られたら NTAG213（PROT=1。NTAG203 は読みを断らない）。PaSoRi 4.0 で断られた後の IDLE は、識別の後の自動読み取りの前に待って対処（担当の報告）。実測の hex はスキル `nfc-pcsc-tags` の tags.md の「NTAG203」。
+- **種類 `NTAG203` は家族を分けた**: `isNtag` は NTAG21x のまま（パスワード・CFG・GET_VERSION・署名・NFC カウンタ・raw session）。Type 2 の共通の振る舞い（NDEF・消去・完全初期化の計画・ロック・バイナリ編集・一括発行・バックアップ）は `isType2`、配置は `type2Layout(kind)`（NTAG203 は `config: null`・`counterPage: 41`）。`ntagPages` は NTAG203 で throw する（CFG を前提にした所が型と例外で落ちる）。
+- ページ 2・3・40・41 は保護単位で、どれも取り消せない。カウンタ（41）は 00 00 のときだけ書ける（0 でなければ・読めなければ書かない。書いた値は足されるだけで照合できない）。動的ロックは 1 ビット 4 ページ（データシートの Fig 7。ロックを立てた実物では未確認）。
+- **実機での確認（2026-11-22、本人が「書いてよい」とした NTAG203）**: 識別 NTAG203・42 ページ全部 ok（開発 0.58 秒・パッケージ版 0.65 秒）。`npm run hw:write` の hw-ntag-write・hw-ntag-erase が通過（hw-ntag-factory・hw-ntag-rawsession・hw-felica は飛ぶ）。`hw:cli` 20 件が通過（NDEF・ページ 6・別の UID で 15・ページ 2・3 は 17、ページ 40・41 は `--dry-run` で関門 PROTECTED_UNIT・一括発行・置いたまま 30・3 回続けて読む・元に戻す・画面に任せる via gui と gui-handover）。最後に元の中身へ戻した。
+- **hw:cli の罠**: 新しい NTAG203 のページ 40・41 は `00000000` なので、`00000000` を書く確かめは「変わらない＝何も送らない＝0」になり、関門を試していなかった（実機で NG として見えた）。違う値を本当に送ると、関門に穴があったときに取り消せない → ページ 40・41 は `--dry-run` の `result.gates` で確かめる（`tests/hw/cli-hw.cjs`）。
+- 1 回だけ、画面の hw テストの直後の hw:cli で、NDEF の書き込みの後の `read` が終了コード 1（INTERNAL）になった。同じ並びを 8 回・hw:cli を 2 回流して再現しなかった（原因は未特定。hw:cli は今は error の code・cause・detail を出す）。
+- PaSoRi 3.0・ACR122 での NTAG203 は未確認。
 
 ## FeliCa Lite-S（2026-11-11 追加）
 

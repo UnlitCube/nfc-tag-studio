@@ -134,6 +134,11 @@ export interface WriteOutcome {
   /** Protection settings were written: they take effect only after the tag is taken off and placed again. */
   reactivate: boolean;
   /**
+   * With `reactivate`: the reader activates the tag again for every connection, so they
+   * take effect from the next read / write without lifting it (readerState.protectionTakesEffectNextRead).
+   */
+  reactivateNext?: boolean;
+  /**
    * The tag is left partly written: "write again with the same tag". Not part of
    * `lines` - <LastWriteCallout /> shows it only while the result belongs to the
    * open document / the tag on the reader, worded by whether that tag is placed

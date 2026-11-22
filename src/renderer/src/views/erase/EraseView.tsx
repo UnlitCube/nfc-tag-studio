@@ -14,7 +14,7 @@
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Eraser, Lock, Nfc, Tag } from 'lucide-react';
-import { isFelica, isMifare, isNtag, specFor } from '@shared/tags';
+import { isFelica, isMifare, isType2, specFor } from '@shared/tags';
 import type { TagImage, WriteRequest } from '@shared/types';
 import { Badge, Button, Callout, Card, EmptyState, KeyValue, Page, PageHeader } from '../../components/ui';
 import { TagOnReader, useOpBlockText } from '../../components/TagOnReader';
@@ -234,7 +234,7 @@ export function EraseView() {
                     [t('erase.tag.kind'), kindLabel(target.kind)],
                     [idName(target.kind), <span key="uid" className="mono" data-testid="erase-uid">{formatUid(target.uid)}</span>],
                     [t('erase.tag.readAt'), whenLabel(target.readAt, lang)],
-                    ...(isNtag(target.kind) || isMifare(target.kind)
+                    ...(isType2(target.kind) || isMifare(target.kind)
                       ? ([[t('erase.tag.ndef'), <span key="ndef" data-testid="erase-ndef">{ndefLabel(t, currentNdef(target))}</span>]] as [string, ReactNode][])
                       : []),
                     ...(unread.length > 0 ? ([[t('erase.tag.denied'), unitCount(target.kind, unread.length, lang)]] as [string, string][]) : []),

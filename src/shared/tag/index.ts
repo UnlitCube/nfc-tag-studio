@@ -36,3 +36,12 @@ export { exportBin, importBin } from './dump-bin';
 export { exportFlipper, importFlipper } from './dump-flipper';
 export { detectDumpFormat, importDump } from './dump';
 export type { DumpFormat } from './dump';
+
+// --- Key / password bytes cleared before saving or printing an image (I4).
+//     Moved from the renderer's views/backup/saveDump.ts on 2026-11-22. ---
+export { redactSecrets } from './redact';
+
+// --- Protected / irreversible units of an edit (the `nfcts write-units` gates).
+//     Contract stub 2026-11-22; implementation: cli-safety (design-cli-delta 変更 A). ---
+export { classifyWriteRisk } from './risk';
+export type { WriteRisk, IrreversibleChange } from './risk';
